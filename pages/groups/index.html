@@ -82,6 +82,7 @@
             <div class="manage-tools">
               <h2>群管操作</h2>
               <button class="text-button primary" type="button" id="manage-global">全局黑名单与联动设置</button>
+              <button class="text-button primary" type="button" id="manage-commands">指令设置</button>
             </div>
             <div class="manage-tools">
               <select id="manage-group" aria-label="选择已绑定群"></select>
@@ -105,12 +106,12 @@
           <p id="manage-alert" role="status" aria-live="polite" hidden></p>
           <form id="manage-settings" class="manage-block" hidden>
             <div class="manage-tools">
-              <label class="checkbox"><input id="manage-kick" type="checkbox">全局拉黑后自动踢出</label>
+              <label class="checkbox"><input id="manage-kick" type="checkbox">后续发言命中时自动踢出</label>
               <label class="checkbox"><input id="manage-recall" type="checkbox">命中全局黑名单或踢出时撤回发言</label>
               <label>每人最多 <input id="manage-limit" type="number" min="1" max="20" required> 条</label>
               <button class="button" type="submit">保存联动设置</button>
             </div>
-            <p>黑名单由插件保存，不修改 QQ 黑名单。开启踢出后，拉黑时从当前群移除，在其他已绑定群识别到同一人发言时再移除。群策略中的名单只在策略覆盖群内联动。本群名单仅撤回当前发言。批量踢出最多撤回 50 条。</p>
+            <p>全局拉黑由插件记录，保存后立即尝试从当前群踢出目标。开启自动踢出后，在任一已绑定群识别到该成员再次发言时，机器人会尝试从发言群踢出。策略名单仅在覆盖的群内联动，本群名单只撤回当前发言。批量踢出最多撤回 50 条发言。</p>
           </form>
           <form id="manage-send-file" class="manage-block" hidden>
             <label>公开文件链接<input type="url" id="manage-url" placeholder="https://" maxlength="2048" required></label>
@@ -611,6 +612,52 @@
       </header>
       <div id="member-fields"></div>
     </dialog>
+
+    <dialog id="command-dialog" class="command-dialog" aria-labelledby="command-title">
+      <header class="dialog-header">
+        <div>
+          <h2 id="command-title">指令设置</h2>
+          <p>所有群通用。将“踢出”改为“踢”后，群主和管理员可发 <code>踢 @成员</code>，也可带 /。原名仍可用。普通成员发指令不处理、不回复。</p>
+          <p>原消息和回复共用 1 至 110 秒的撤回延时。QQ 通常不允许撤回管理员原消息，失败不影响执行。成员发言、全体提醒和面板另行设置。</p>
+        </div>
+        <button class="close-button" type="button" id="command-close" aria-label="关闭">×</button>
+      </header>
+      <form id="command-form" novalidate>
+        <div class="command-toolbar">
+          <input id="command-search" type="search" autocomplete="off" placeholder="搜索原名或新名称" aria-label="搜索指令">
+          <button class="text-button" type="button" id="command-reset-all">全部恢复默认</button>
+        </div>
+        <div id="command-list">
+          <fieldset class="batch-overwrite" id="command-fields" aria-label="各指令的名称和撤回设置"></fieldset>
+        </div>
+        <p class="command-empty" id="command-empty" hidden>没有匹配的指令</p>
+        <p id="command-alert" class="command-alert" role="status" aria-live="polite" hidden></p>
+        <footer class="dialog-actions">
+          <button class="button secondary" type="button" id="command-cancel">关闭</button>
+          <button class="button" type="button" id="command-retry" hidden>重新加载</button>
+          <button class="button" type="submit" id="command-save">保存指令设置</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <template id="command-template">
+      <div class="command-row">
+        <div class="command-default">
+          <strong></strong>
+          <button class="text-button primary" type="button">恢复默认</button>
+        </div>
+        <label><span>自定义名称</span><input class="command-name" type="text" maxlength="20" autocomplete="off" required></label>
+        <label class="command-recall checkbox"><input class="command-recall-toggle" type="checkbox"><span>尝试撤回原消息</span></label>
+        <label><span>机器人回复</span>
+          <select class="command-reply-recall">
+            <option value="inherit">跟随群策略</option>
+            <option value="on">自动撤回回复</option>
+            <option value="off">保留回复</option>
+          </select>
+        </label>
+        <label><span>延时（秒）</span><input class="command-recall-seconds" type="number" min="1" max="110" step="1" required></label>
+      </div>
+    </template>
 
     <dialog id="confirm-dialog" class="confirm-dialog">
       <form method="dialog">

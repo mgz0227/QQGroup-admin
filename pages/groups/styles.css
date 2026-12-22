@@ -220,6 +220,55 @@ dialog::backdrop { background: rgba(21, 29, 40, .48); }
 #manage-results > .identity-card-body { border-top: 0; }
 #member-fields .identity-card-body { border-top: 0; }
 
+.command-dialog { width: min(880px, calc(100% - 28px)); }
+.command-dialog[open], #command-form { display: flex; flex-direction: column; min-height: 0; font-size: 14px; }
+.command-dialog .dialog-header { padding: 16px 22px; line-height: 1.5; }
+.command-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 12px 22px; border-bottom: 1px solid #e5e9ee; background: #fafbfc; }
+#command-search { min-width: 0; max-width: 360px; }
+.command-toolbar button { flex: none; }
+#command-list { min-height: 100px; max-height: min(56vh, 570px); padding: 0 22px; overflow-y: auto; overscroll-behavior: contain; }
+#command-list:has(#command-fields:empty) { display: none; }
+.command-row { display: grid; grid-template-columns: 120px minmax(120px, 1fr) 125px 152px 96px; gap: 14px; align-items: center; padding: 12px 0; }
+.command-row + .command-row { border-top: 1px solid #e5e9ee; }
+.command-row label { min-width: 0; font-size: 13px; }
+.command-row label > span { display: block; margin-bottom: 5px; }
+.command-default { display: flex; flex-direction: column; align-items: start; }
+.command-default button { padding: 0; font-size: 12px; }
+.command-row input:disabled { opacity: .55; }
+#command-list .command-recall { margin: 0; font-weight: 400; min-height: 40px; cursor: pointer; }
+.command-recall input { flex: none; accent-color: #1769aa; }
+.command-alert, .command-empty { padding: 8px 22px; color: #697386; line-height: 1.5; overflow-wrap: anywhere; }
+.command-alert.error { background: #fde8e7; color: #9b2c2c; }
+.command-dialog .dialog-actions { flex: none; border-top: 1px solid #e5e9ee; padding: 12px 22px; }
+
+@media (max-width: 840px) {
+  .command-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) 96px; gap: 10px; }
+  .command-default { grid-column: 1 / 2; }
+  .command-default + label { grid-column: 2 / -1; }
+}
+
+@media (max-width: 560px) {
+  .command-dialog .dialog-header { padding: 12px; }
+  .command-dialog .dialog-header p { font-size: 12px; }
+  .command-toolbar, .command-dialog .dialog-actions, .command-alert { padding: 8px 12px; }
+  #command-list { padding: 0 12px; }
+  .command-row { grid-template-columns: minmax(0, 1fr) 90px; gap: 8px; }
+  .command-default, .command-default + label, .command-recall { grid-column: 1 / -1; }
+  .command-default { flex-direction: row; align-items: center; justify-content: space-between; }
+  .command-dialog .button { padding: 8px 12px; }
+}
+
+@media (max-width: 560px) and (max-height: 630px) {
+  .command-row { padding: 6px 0; gap: 4px; }
+  .command-dialog .dialog-header p { margin-top: 4px; line-height: 1.4; }
+}
+
+@media (max-height: 460px) {
+  .command-dialog { max-height: calc(100vh - 16px); }
+  .command-dialog .dialog-header, .command-toolbar, .command-dialog .dialog-actions { padding: 6px 16px; }
+  .command-dialog .dialog-header p { margin-top: 3px; font-size: 12px; line-height: 1.35; }
+}
+
 .toast { position: fixed; right: 24px; bottom: 24px; z-index: 20; max-width: min(420px, calc(100% - 48px)); padding: 11px 15px; transform: translateY(16px); border-radius: 6px; background: #1f6b45; color: #fff; opacity: 0; pointer-events: none; transition: opacity .16s, transform .16s; }
 .toast.danger { background: #a72b2b; }
 .toast.visible { transform: translateY(0); opacity: 1; }
@@ -294,6 +343,7 @@ dialog::backdrop { background: rgba(21, 29, 40, .48); }
   .bilibili-qr { grid-column: auto; }
   .dialog-header { padding: 18px; }
   .dialog-actions { padding: 14px 18px 18px; }
+  .command-dialog .dialog-header .close-button { flex-shrink: 0; }
   .toast { right: 16px; bottom: 16px; }
 }
 
@@ -341,6 +391,10 @@ dialog::backdrop { background: rgba(21, 29, 40, .48); }
   .text-button { color: #c3ccd7; }
   .manage-block, #manage-alert, .manage-row { border-color: #343c46; }
   .manage-block p, .manage-row small, .confirm-dialog p { color: #aeb8c4; }
+  .command-toolbar { border-color: #39424d; background: #1b2128; }
+  .command-row + .command-row, .command-dialog .dialog-actions { border-color: #39424d; }
+  .command-alert, .command-empty { color: #aeb8c4; }
+  .command-alert.error { background: #3b2020; color: #ff9e94; }
   .text-button.danger { color: #ff9e94; }
   .text-button.primary, .view-tab.active { color: #86c6ff; }
 }

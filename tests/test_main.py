@@ -4222,7 +4222,8 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         )
         plugin._api = lambda _event: api
 
-        results = [result async for result in plugin.mute_member_compact(event)]
+        event.message_obj.raw_message.author.member_role = "admin"
+        results = [result async for result in plugin.manage_command(event)]
 
         self.assertEqual(results, [])
         self.assertTrue(event.stopped)
@@ -6553,16 +6554,20 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("没有写入全体禁言或解禁的接口", results[0])
         self.assertIn("none", results[0])
 
-    def test_compact_commands_require_wake_prefix(self):
-        _plugin, client = self.plugin()
-        event = FakeEvent(client, "禁言<@member-1> 45")
-        event.is_at_or_wake_command = False
-
-        command_filter = module.WakeCommandFilter(False)
-
-        self.assertFalse(command_filter.filter(event, TestConfig()))
-        event.is_at_or_wake_command = True
-        self.assertTrue(command_filter.filter(event, TestConfig()))
+    async def test_bare_compact_command_uses_qq_group_role(self):
+        plugin, client = self.plugin()
+        for role, expected in (("member", False), ("owner", True), ("admin", True)):
+            event = FakeEvent(client, "解禁<@member-1>")
+            event.is_at_or_wake_command = False
+            event.message_obj.message_id = role
+            event.message_obj.raw_message.author.member_role = role
+            event.message_obj.raw_message.mentions = [{"member_openid": "member-1"}]
+            api = SimpleNamespace(set_member_mutes=AsyncMock())
+            plugin._api = lambda _event, api=api: api
+            results = [value async for value in plugin.manage_command(event)]
+            self.assertTrue(event.stopped)
+            self.assertEqual(bool(results), expected)
+            self.assertEqual(api.set_member_mutes.await_count, int(expected))
 
     def test_legacy_config_is_migrated_once(self):
         config = TestConfig(

@@ -1873,6 +1873,163 @@
     approve: "同意入群", decline: "拒绝入群"
   };
 
+  var commandDialog = element("command-dialog");
+  var commandList = element("command-fields");
+  var commandSearch = element("command-search");
+  var commandDirty = false;
+  var commandBusy = false;
+
+  function commandAlert(message, danger) {
+    var node = element("command-alert");
+    node.hidden = !message;
+    node.classList.toggle("error", Boolean(danger));
+    node.textContent = message || "";
+  }
+
+  function commandControls(busy) {
+    commandBusy = busy;
+    element("manage-commands").disabled = busy;
+    commandList.disabled = busy;
+    commandSearch.disabled = busy || !commandList.childElementCount;
+    element("command-reset-all").disabled = commandSearch.disabled;
+    element("command-save").disabled = commandSearch.disabled;
+    element("command-retry").hidden = busy || !!commandList.childElementCount;
+  }
+
+  function filterCommands() {
+    var query = commandSearch.value.trim().toLowerCase();
+    var visible = 0;
+    commandList.querySelectorAll(".command-row").forEach(function (row) {
+      var names = row.dataset.defaultName + " " + row.querySelector(".command-name").value;
+      row.hidden = !names.toLowerCase().includes(query);
+      if (!row.hidden) visible++;
+    });
+    element("command-empty").hidden = visible > 0 || !commandList.childElementCount;
+    element("command-list").scrollTop = 0;
+  }
+
+  function renderCommand(data) {
+    var row = element("command-template").content.firstElementChild.cloneNode(true);
+    row.dataset.key = data.key;
+    row.dataset.defaultName = data.default_name;
+    row.querySelector("strong").textContent = data.default_name;
+    var name = row.querySelector(".command-name");
+    var original = row.querySelector(".command-recall-toggle");
+    var reply = row.querySelector(".command-reply-recall");
+    var seconds = row.querySelector(".command-recall-seconds");
+    name.setAttribute("aria-label", data.default_name + " 的自定义名称");
+    original.setAttribute("aria-label", data.default_name + " 尝试撤回原消息");
+    reply.setAttribute("aria-label", data.default_name + " 的回复撤回设置");
+    seconds.setAttribute("aria-label", data.default_name + " 的撤回延时秒数");
+    function updateDelay() {
+      seconds.disabled = !original.checked && reply.value !== "on";
+      if (seconds.disabled && (!Number.isInteger(seconds.valueAsNumber) ||
+          seconds.valueAsNumber < 1 || seconds.valueAsNumber > 110)) {
+        seconds.value = data.recall_seconds;
+      }
+    }
+    name.value = data.name;
+    original.checked = data.recall_enabled;
+    reply.value = data.reply_recall;
+    seconds.value = data.recall_seconds;
+    updateDelay();
+    original.addEventListener("change", updateDelay);
+    reply.addEventListener("change", updateDelay);
+    var reset = row.querySelector("button");
+    reset.setAttribute("aria-label", data.default_name + " 恢复默认");
+    reset.addEventListener("click", function () { resetCommand(row); });
+    return row;
+  }
+
+  function resetCommand(row) {
+    row.querySelector(".command-name").value = row.dataset.defaultName;
+    row.querySelector(".command-recall-toggle").checked = false;
+    row.querySelector(".command-reply-recall").value = "inherit";
+    var seconds = row.querySelector(".command-recall-seconds");
+    seconds.value = 10;
+    seconds.disabled = true;
+    commandDirty = true;
+    commandAlert("已恢复默认值，保存后生效。");
+  }
+
+  function readCommands() {
+    var rows = Array.from(commandList.querySelectorAll(".command-row"));
+    var names = new Map([["踢人", "kick"]]);
+    rows.forEach(function (row) { names.set(row.dataset.defaultName.toLowerCase(), row.dataset.key); });
+    return rows.map(function (row) {
+      var key = row.dataset.key;
+      var input = row.querySelector(".command-name");
+      var name = input.value.trim();
+      var seconds = row.querySelector(".command-recall-seconds");
+      function invalid(field, message) {
+        if (row.hidden) {
+          commandSearch.value = "";
+          filterCommands();
+        }
+        field.focus();
+        throw new Error("“" + row.dataset.defaultName + "”" + message);
+      }
+      if (!/^[\u4e00-\u9fffA-Za-z0-9_-]{1,20}$/.test(name) || !/[\u4e00-\u9fffA-Za-z]/.test(name)) {
+        invalid(input, "请输入 1 至 20 个汉字、英文字母、数字、下划线或短横线，至少包含一个汉字或字母。");
+      }
+      var previous = names.get(name.toLowerCase());
+      if (previous && previous !== key) invalid(input, "与其他指令重名，请更换名称。");
+      names.set(name.toLowerCase(), key);
+      if (!seconds.checkValidity()) invalid(seconds, "的撤回延时应为 1 至 110 秒的整数。");
+      return {
+        key: key, name: name,
+        recall_enabled: row.querySelector(".command-recall-toggle").checked,
+        reply_recall: row.querySelector(".command-reply-recall").value,
+        recall_seconds: seconds.valueAsNumber
+      };
+    });
+  }
+
+  async function openCommandSettings() {
+    if (commandBusy) return;
+    if (!commandDialog.open) commandDialog.showModal();
+    commandSearch.value = "";
+    if (commandDirty) {
+      filterCommands();
+      return commandAlert("已保留本页尚未保存的修改。");
+    }
+    commandList.replaceChildren();
+    element("command-empty").hidden = true;
+    commandControls(true);
+    commandAlert("正在加载指令设置…");
+    try {
+      var result = await apiGet("commands");
+      if (!result || !Array.isArray(result.commands) || !result.commands.length) {
+        throw new Error("未收到指令列表");
+      }
+      commandList.replaceChildren(...result.commands.map(renderCommand));
+      element("command-list").scrollTop = 0;
+      commandAlert("");
+    } catch (error) {
+      commandAlert("加载失败，请重新加载。" + (error.message || ""), true);
+    } finally {
+      commandControls(false);
+    }
+  }
+
+  async function saveCommandSettings(event) {
+    event.preventDefault();
+    if (commandBusy || !commandList.childElementCount) return;
+    try {
+      var rows = readCommands();
+      commandControls(true);
+      commandAlert("正在保存…");
+      await apiPost("commands/save", { commands: rows });
+      commandDirty = false;
+      commandDialog.close();
+      toast("指令设置已保存");
+    } catch (error) {
+      commandAlert(error.message || "保存失败", true);
+    } finally {
+      commandControls(false);
+    }
+  }
+
   function manageAlert(message, danger) {
     var alert = element("manage-alert");
     alert.hidden = !message;
@@ -1937,7 +2094,7 @@
       kick: "仅从当前群移除，是否同时撤回发言取决于全局联动设置。",
       mute: "禁言时长为 1 秒至 30 天。每次最多操作 20 人。",
       blacklist_add: "插件在本群拦截该成员发言。其他群不受影响。",
-      global_add: "请使用当前群成员 OpenID。适用于所有已绑定群，可在「全局黑名单与联动设置」中配置踢出和撤回。",
+      global_add: "请使用当前群成员 OpenID。名单保存后会立即尝试移除当前群目标，后续群内命中是否自动踢出由开关控制，消息撤回按独立开关尝试执行。",
       global_del: "移除插件全局记录。保留本群及群策略中另行配置的黑名单。",
       blacklist_del: "仅移除本群拦截记录，插件全局黑名单仍然生效。"
     }[action] || "勾选成员或填写 OpenID，每次最多 20 人。";
@@ -2157,9 +2314,9 @@
     var groupId = manageGroup.value;
     var scope = "“" + manageGroup.selectedOptions[0].text + "”";
     var description = {
-      settings: "应用到所有已绑定群。自动踢出" + (fields.kick_enabled ? "开启" : "关闭") +
-        "，撤回发言" + (fields.recall_enabled ? "开启，每人最多 " + fields.recall_count + " 条" : "关闭") + "。",
-      global_add: "适用于全部已绑定群。若已开启踢出，会先从" + scope + "移除，其他群在检测到该成员发言时移除。按设置撤回发言。",
+      settings: "应用到所有已绑定群。全局拉黑保存后立即尝试从当前群踢出目标。后续发言命中自动踢出" + (fields.kick_enabled ? "开启" : "关闭") +
+        "，成员发言撤回" + (fields.recall_enabled ? "开启，每人最多 " + fields.recall_count + " 条" : "关闭") + "。",
+      global_add: "适用于全部已绑定群。保存名单后会立即尝试从" + scope + "移除，其他群在检测到该成员发言时是否移除由自动踢出开关控制，发言撤回按独立设置尝试。",
       global_del: "从所有已绑定群共用的全局黑名单中移除。不会更改本群名单或其他策略。",
       kick: "从" + scope + "移除成员，按设置撤回发言。该操作无法撤销。",
       mute: "在" + scope + "禁言 " + fields.seconds + " 秒。",
@@ -2187,6 +2344,35 @@
   element("manage-global").addEventListener("click", function () {
     manageSource.value = "global_list";
     loadManagement(0);
+  });
+  element("manage-commands").addEventListener("click", openCommandSettings);
+  element("command-retry").addEventListener("click", openCommandSettings);
+  element("command-form").addEventListener("submit", saveCommandSettings);
+  commandSearch.addEventListener("input", filterCommands);
+  commandSearch.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") event.preventDefault();
+  });
+  commandList.addEventListener("input", function () {
+    commandDirty = true;
+    commandAlert("");
+  });
+  function closeCommands() {
+    if (commandBusy && commandList.childElementCount) return;
+    commandDialog.close();
+    if (commandDirty) toast("已暂存本页修改，保存后才会生效。");
+  }
+  element("command-close").addEventListener("click", closeCommands);
+  element("command-cancel").addEventListener("click", closeCommands);
+  commandDialog.addEventListener("cancel", function (event) {
+    event.preventDefault();
+    closeCommands();
+  });
+  element("command-reset-all").addEventListener("click", function () {
+    confirmAction("全部恢复默认", "将重置全部指令名称及撤回选项，包括筛选范围外的指令。保存后生效。", function () {
+      commandSearch.value = "";
+      commandList.querySelectorAll(".command-row").forEach(resetCommand);
+      filterCommands();
+    });
   });
   element("manage-reload").addEventListener("click", function () { loadManagement(0); });
   element("manage-prev").addEventListener("click", function () { loadManagement(managePage - 1); });

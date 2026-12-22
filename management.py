@@ -292,7 +292,7 @@ class GroupManagement:
         action = payload.get("action")
         if not isinstance(action, str) or action not in READS | WRITES:
             raise ValueError("不支持的群管操作")
-        if action in WRITES and payload.get("confirmed") is not True:
+        if event is None and action in WRITES and payload.get("confirmed") is not True:
             raise ValueError("请先确认群管操作")
         cursor = payload.get("cursor", "")
         if not isinstance(cursor, str) or len(cursor) > 2048:
@@ -319,15 +319,13 @@ class GroupManagement:
         ):
             raise ValueError("请指定成员")
         if action in {"kick", "global_add", "blacklist_add", "mute"}:
+            sender = self.plugin._context(event)[2].casefold() if event else ""
             for member in ids:
+                if member.casefold() == sender:
+                    raise ValueError("不能对自己执行该操作")
                 known = self._known.get((group, member.casefold()), {})
                 if known.get("bot") or known.get("member_role") in {"admin", "owner"}:
                     raise ValueError("请选择普通群成员，不能操作群主、管理员或机器人")
-                if (
-                    event
-                    and member.casefold() == self.plugin._context(event)[2].casefold()
-                ):
-                    raise ValueError("不能对自己执行该操作")
         if action == "recent":
             cutoff = time.monotonic() - 120
             rows = [
@@ -379,21 +377,21 @@ class GroupManagement:
             if action == "settings":
                 return {**self.settings, "message": "全局黑名单联动设置已保存"}
             summary = f"全局黑名单已保存，共 {len(self.records)} 人"
-            if action == "global_del" or not any(
-                (self.settings["kick_enabled"], self.settings["recall_enabled"])
-            ):
+            if action == "global_del":
                 return {"message": summary}
 
-        client = (
-            self.plugin._client(event)
-            if event
-            else self.plugin._platform_clients().get(platform)
-        )
-        if client is None:
+        try:
+            if event:
+                api = self.plugin._api(event)
+            else:
+                client = self.plugin._platform_clients().get(platform)
+                if client is None:
+                    raise RuntimeError("对应的 QQ 机器人未连接")
+                api = QQGroupAPI(client)
+        except RuntimeError:
             if action == "global_add":
-                return {"message": summary + "。机器人离线，未执行联动"}
-            raise RuntimeError("对应的 QQ 机器人未连接")
-        api = self.plugin._api(event) if event else QQGroupAPI(client)
+                return {"message": summary + "。机器人离线，未踢出成员或撤回消息"}
+            raise
         if action == "send_file":
             url = self.plugin._web._text(
                 payload.get("url"), "文件链接", 2048, required=True
@@ -459,7 +457,7 @@ class GroupManagement:
             if action == "approve":
                 try:
                     await self.plugin._send_welcome_messages(
-                        client, group, ids[0], request=request
+                        api.client, group, ids[0], request=request
                     )
                 except Exception as exc:  # noqa: BLE001 - approval already committed
                     self.plugin.logger.warning("审批后发送欢迎消息失败：%s", exc)
@@ -469,8 +467,9 @@ class GroupManagement:
             return {"message": "已通过申请" if action == "approve" else "已拒绝申请"}
         if action in {"kick", "global_add"}:
             results = [summary] if action == "global_add" else []
-            if action == "kick" or self.settings["kick_enabled"]:
-                results.append(await self.remove(api, group, ids))
+            # Explicit global bans remove the target here. kick_enabled only
+            # controls automatic removal on later messages in bound groups.
+            results.append(await self.remove(api, group, ids))
             if self.settings["recall_enabled"]:
                 messages = self.messages(group, ids)
                 failed = await self.plugin._recall_messages(api, group, messages)
@@ -508,7 +507,7 @@ class GroupManagement:
             if re.search(r"<\s*(?:qqbot-|@)|@everyone", text, re.IGNORECASE):
                 raise ValueError("提醒内容不能包含额外的提醒标签")
             await self.plugin._send_group_text(
-                client,
+                api.client,
                 group,
                 "<qqbot-at-everyone /> " + text,
                 message_id=str(event.message_obj.message_id) if event else "",

@@ -1,6 +1,6 @@
 name: astrbot_plugin_qqgroup_admin
 display_name: QQ 群聊管理
-short_desc: QQ 官方群管理，支持本地黑名单、跨群踢出与撤回、入群审批、欢迎、消息审查、禁言、关键词回复和 B 站推送。
+short_desc: QQ 官方群管理，支持群管指令自定义与免前缀触发、本地黑名单、跨群踢出与撤回、入群审批、欢迎、消息审查、禁言、关键词回复和 B 站推送。
 desc: >-
   基于 QQ 官方机器人 OpenAPI 的群聊管理插件，支持群信息查询、成员禁言与解禁、
   入群申请按钮审批、QQ 号码白名单，以及由 B 站 UID、关键词、AND/OR 条件和
@@ -8,7 +8,7 @@ desc: >-
   入群欢迎消息、B 站动态与直播推送、群文件 URL 发送、关键词回复、最近消息撤回、全局 AI 主备及二次确认审核、跨成员刷图与连续复读检测、
   插件自管的全局黑名单、跨群踢出与撤回、群成员与公告查询、全体提醒、单群黑白名单、
   消息频率限制、QQ 原生群指令面板、群内设置按钮和独立 WebUI 管理页面。
-version: 2.21.0
+version: 2.22.0
 author: mgz0227
 repo: https://github.com/mgz0227/QQGroup-admin
 astrbot_version: ">=4.27.3,<5"

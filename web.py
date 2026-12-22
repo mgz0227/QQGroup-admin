@@ -1452,6 +1452,13 @@ class GroupAdminWeb:
     async def page_list(self) -> Any:
         return self._response(await self._groups())
 
+    async def page_commands(self) -> Any:
+        return self._response(self.plugin.commands.current.export())
+
+    async def page_commands_save(self) -> Any:
+        updated = await self.plugin.commands.save(await self._payload())
+        return self._response(updated, message="指令设置已保存")
+
     async def page_manage(self) -> Any:
         payload = await self._payload()
         group = self._validated_group(payload)
@@ -1848,6 +1855,8 @@ class GroupAdminWeb:
         routes = (
             ("/overview", self.page_overview, ["GET"], "QQ群审核概览"),
             ("/list", self.page_list, ["GET"], "QQ群审核配置列表"),
+            ("/commands", self.page_commands, ["GET"], "查询群管指令设置"),
+            ("/commands/save", self.page_commands_save, ["POST"], "保存群管指令设置"),
             ("/manage", self.page_manage, ["POST"], "查询与管理已绑定的 QQ 群"),
             (
                 "/global-keyword-replies",

@@ -40,6 +40,7 @@ from .bilibili_card import (
     bilibili_media_url_candidates,
     render_bilibili_card,
 )
+from .commands import COMMANDS, DEFAULT_NAMES, CommandPreferences
 from .image_ocr import (
     embedded_image_text,
     is_remote_gif_ref,
@@ -447,11 +448,6 @@ def normalize_welcome_rules(value: Any) -> list[dict[str, Any]]:
     return result
 
 
-class WakeCommandFilter(filter.CustomFilter):
-    def filter(self, event: AstrMessageEvent, _cfg: AstrBotConfig) -> bool:
-        return bool(event.is_at_or_wake_command)
-
-
 def guarded(handler):
     @wraps(handler)
     async def wrapper(*args, **kwargs):
@@ -463,43 +459,6 @@ def guarded(handler):
             yield event.plain_result(f"操作失败：{exc}")
 
     return wrapper
-
-
-def qq_admin_command(name: str):
-    def decorator(handler):
-        wrapped = guarded(handler)
-        wrapped = filter.command(name)(wrapped)
-        wrapped = filter.platform_adapter_type(QQ_PLATFORM_TYPES)(wrapped)
-        wrapped = filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)(
-            wrapped
-        )
-        return filter.permission_type(filter.PermissionType.ADMIN)(wrapped)
-
-    return decorator
-
-
-def qq_group_command(name: str):
-    def decorator(handler):
-        wrapped = guarded(handler)
-        wrapped = filter.command(name)(wrapped)
-        wrapped = filter.platform_adapter_type(QQ_PLATFORM_TYPES)(wrapped)
-        return filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)(wrapped)
-
-    return decorator
-
-
-def qq_admin_regex(pattern: str):
-    def decorator(handler):
-        wrapped = guarded(handler)
-        wrapped = filter.regex(pattern)(wrapped)
-        wrapped = filter.custom_filter(WakeCommandFilter, False)(wrapped)
-        wrapped = filter.platform_adapter_type(QQ_PLATFORM_TYPES)(wrapped)
-        wrapped = filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)(
-            wrapped
-        )
-        return filter.permission_type(filter.PermissionType.ADMIN)(wrapped)
-
-    return decorator
 
 
 def split_message(text: str, limit: int = 3000) -> list[str]:
@@ -516,32 +475,6 @@ def split_message(text: str, limit: int = 3000) -> list[str]:
 
 
 class QQGroupAdmin(Star):
-    HELP = """QQ 群聊管理命令
-/群信息
-/成员记录 <成员OpenID|@成员> [1-10]
-/群成员 [游标]、/最近发言 [游标]、/成员信息 @成员、/群公告 [游标]
-/踢出 @成员 确认、/本群拉黑 @成员 确认、/本群解黑 @成员 确认
-/全局拉黑 @成员 确认、/全局解黑 <成员OpenID> 确认
-/本群黑名单、/全局黑名单、/黑名单设置 [踢出开关] [撤回开关] [条数] 确认
-/全体提醒 <内容> 确认
-/上传群文件 <URL> [文件名]
-/机器人状态
-/申请列表 [游标]
-/审核设置
-/同步指令面板
-/禁言状态
-/禁言 <成员OpenID|@成员> <60|30m|2h|7d>
-/解禁 <成员OpenID|@成员>
-/撤回 <数量>|<成员OpenID|@成员> [数量]
-/全体禁言
-/全体解禁
-/自动审核状态
-/自动审核开启 <QQ号,...>
-/自动审核添加 <QQ号,...>
-/自动审核移除 <QQ号,...>
-/自动审核同步 确认
-/自动审核关闭 确认"""
-
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
@@ -633,6 +566,7 @@ class QQGroupAdmin(Star):
         self._migrate_config()
         self._web = GroupAdminWeb(self, context)
         self.management = GroupManagement(self)
+        self.commands = CommandPreferences(self)
 
     def _migrate_config(self) -> None:
         changed = False
@@ -1194,6 +1128,7 @@ class QQGroupAdmin(Star):
         getter = getattr(self, "get_kv_data", None)
         if getter:
             self.management.load(await getter(BLOCKLIST_KEY, {}))
+            await self.commands.load()
         value = await getter(STATE_KEY, {}) if getter else {}
         if not isinstance(value, dict):
             self.logger.warning("QQ群管理持久状态格式错误，已忽略")
@@ -1569,14 +1504,15 @@ class QQGroupAdmin(Star):
         client: Any,
         group_openid: str,
         sent: Any,
+        *,
+        event: AstrMessageEvent | None = None,
     ) -> None:
-        policy = self._global_policy_for_group(group_openid)
-        delay = self._bounded_int(
-            self._policy_value(policy, "bot_message_recall_seconds"),
-            0,
-            0,
-            120,
-        )
+        delay = getattr(event, "_qqgroup_admin_reply_delay", None)
+        if delay is None:
+            policy = self._global_policy_for_group(group_openid)
+            delay = self._bounded_int(
+                self._policy_value(policy, "bot_message_recall_seconds"), 0, 0, 120
+            )
         raw_message_id = (
             sent
             if isinstance(sent, str)
@@ -1633,7 +1569,7 @@ class QQGroupAdmin(Star):
             sent = await post_send_one(message_to_send, *args, **kwargs)
             if client is not None:
                 try:
-                    self._schedule_policy_recall(client, group_openid, sent)
+                    self._schedule_policy_recall(client, group_openid, sent, event=event)
                 except Exception as exc:  # noqa: BLE001 - never block a core reply
                     self.logger.debug("AstrBot 核心消息自动撤回调度失败：%s", exc)
             return sent
@@ -3244,11 +3180,6 @@ class QQGroupAdmin(Star):
         if len(targets) != 1:
             raise ValueError("使用 @成员 时，消息中必须恰好提及一名非机器人用户")
         return targets[0]
-
-    @staticmethod
-    def _confirm(value: str) -> None:
-        if value != "确认":
-            raise ValueError("危险操作需要在命令末尾输入“确认”")
 
     @staticmethod
     def _recall_count(value: str) -> int:
@@ -5881,6 +5812,7 @@ class QQGroupAdmin(Star):
         settings: dict[str, Any],
         *,
         global_match: bool,
+        silent: bool = False,
     ) -> None:
         event.stop_event()
         # Claim this delivery before any network I/O, including failed removals.
@@ -5934,7 +5866,7 @@ class QQGroupAdmin(Star):
                 "kick" if kicked.startswith("已踢出") else "record_only"
             ),
         )
-        if not recall or message_id in failed:
+        if silent or not recall or message_id in failed:
             return
         reply = settings["global_blacklist_reply" if global_match else "blacklist_reply"]
         at_member = settings["global_blacklist_at" if global_match else "blacklist_at"]
@@ -6070,7 +6002,11 @@ class QQGroupAdmin(Star):
             # A silent AI filter must not hide a blocked sender from group moderation.
             if (self.management.records or policy.get("global_member_blacklist")
                     or entry.get("member_blacklist")):
-                await self._audit_group_message_impl(event, blacklist_only=True)
+                await self._audit_group_message_impl(
+                    event,
+                    blacklist_only=True,
+                    silent=bool(self.commands.current.match(event.get_message_str() or "")),
+                )
 
     @filter.platform_adapter_type(QQ_PLATFORM_TYPES)
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=1000)
@@ -6089,7 +6025,7 @@ class QQGroupAdmin(Star):
             self.logger.warning("群消息审核失败，本条已放行：%s", exc)
 
     async def _audit_group_message_impl(
-        self, event: AstrMessageEvent, *, blacklist_only: bool = False
+        self, event: AstrMessageEvent, *, blacklist_only: bool = False, silent: bool = False
     ) -> None:
         try:
             raw, group_openid, member_openid = self._context(event)
@@ -6134,7 +6070,7 @@ class QQGroupAdmin(Star):
             ):
                 await self._handle_member_blacklist(
                     event, group_openid, member_openid, message_id, delivery_key,
-                    settings, global_match=global_match,
+                    settings, global_match=global_match, silent=silent,
                 )
                 return
         if blacklist_only:
@@ -6634,62 +6570,162 @@ class QQGroupAdmin(Star):
             text = text.replace(char, f"\\{char}")
         return text
 
-    @qq_admin_command("群帮助")
+    @guarded
     async def help_command(self, event: AstrMessageEvent):
-        """显示完整命令帮助。"""
+        """显示当前已保存的指令名称和用法。"""
         self._context(event)
-        yield event.plain_result(self.HELP)
+        options = self.commands.current
+        lines = ["QQ 群管指令（群主和管理员可直接发送，/ 可省略）"]
+        lines.extend(options.help_line(key) for key in COMMANDS)
+        yield event.plain_result("\n".join(lines))
 
-    @qq_admin_regex(
-        r"^/?(?:踢出|踢人|全局拉黑|全局解黑|本群拉黑|本群解黑|成员信息|全体提醒|黑名单设置|群成员|最近发言|群公告|全局黑名单|本群黑名单)(?=$|\s|@|<@)"
-    )
+    @filter.platform_adapter_type(QQ_PLATFORM_TYPES)
+    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize)
     async def manage_command(self, event: AstrMessageEvent):
-        """成员操作和插件本地名单。写操作要求明确确认。"""
-        _, group, _ = self._context(event)
-        raw = event.get_message_str().strip().removeprefix("/")
-        match = re.fullmatch(r"([\u4e00-\u9fff]+)(.*)", raw, re.S)
+        """Handle QQ group commands before history, keywords and default AI replies."""
+        options = self.commands.current
+        match = options.match(event.get_message_str() or "")
         if not match:
             return
-        name, args = match[1], match[2].strip()
-        actions = {
-            "群成员": "members", "成员信息": "member", "群公告": "announcements",
-            "最近发言": "recent",
-            "全局黑名单": "global_list", "本群黑名单": "blacklist",
-            "踢出": "kick", "踢人": "kick", "本群拉黑": "blacklist_add",
-            "本群解黑": "blacklist_del", "全局拉黑": "global_add",
-            "全局解黑": "global_del", "全体提醒": "at_all", "黑名单设置": "settings",
-        }
-        action = actions.get(name)
-        if not action:
+        raw = event.message_obj.raw_message
+        data = self._raw_data(event)
+        group = str(getattr(raw, "group_openid", "") or data.get("group_openid") or "")
+        if not group:  # QQ guild channels share the GROUP_MESSAGE event type.
             return
+        key, args = match
+        prevent_llm = getattr(event, "should_call_llm", None)
+        if callable(prevent_llm):
+            prevent_llm(True)
+        try:
+            author = self._author(event)
+            member = str(author.get("member_openid") or "")
+            if not member or author.get("bot"):
+                return
+            if self._message_role(event) not in GROUP_ADMIN_ROLES:
+                # Command-looking text must not exempt a blocked sender from
+                # moderation, but it must never trigger a notice or a command.
+                await self._audit_group_message_impl(
+                    event, blacklist_only=True, silent=True
+                )
+                return
+            entry = self._group_config(group)
+            if (
+                entry
+                and entry.get("platform_id")
+                and entry["platform_id"] != event.get_platform_id()
+            ):
+                return
+            message_id = str(
+                getattr(event.message_obj, "message_id", "") or data.get("id") or ""
+            )
+            if message_id:
+                seq = str(getattr(raw, "msg_seq", "") or data.get("msg_seq") or "")
+                delivery = (str(event.get_platform_id()), group, message_id, seq)
+                if self._moderation.duplicate(delivery) is not None:
+                    return
+                self._moderation.remember(delivery, True)
+            if entry and entry.get("platform_id"):
+                self.management.observe(group, member, author, spoken=True)
+            self._moderation.break_rate(group, member)
+            self._moderation.break_repeat(group)
+            original_delay, reply_delay = options.delays(key)
+            event._qqgroup_admin_reply_delay = reply_delay
+            await self.track_core_group_reply_recall(event)
+            if original_delay and message_id:
+                try:
+                    self._schedule_recall(
+                        self._client(event), group, message_id, original_delay, "command"
+                    )
+                except RuntimeError as exc:
+                    self.logger.warning("未能安排指令撤回：%s", exc)
+            command = COMMANDS[key]
+            if command.handler:
+                handler = getattr(self, command.handler)
+                params = self._command_arguments(event, key, args)
+                results = handler(event, *params)
+            else:
+                results = self._manage_action(event, group, key, options.name(key), args)
+            async for result in results:
+                yield result
+        except (QQAPIError, TypeError, ValueError, RuntimeError) as exc:
+            if self._message_role(event) in GROUP_ADMIN_ROLES:
+                yield event.plain_result(f"操作失败：{exc}")
+            else:
+                self.logger.warning("静默检查群管指令时出错：%s", exc)
+        finally:
+            # Stopping before yielding would suppress the administrator's result.
+            event.stop_event()
+
+    def _command_arguments(
+        self, event: AstrMessageEvent, key: str, args: str
+    ) -> list[str]:
+        if key in {"review_sync", "review_close"} and args == "确认":
+            return []
+        if key == "send_file" and args:
+            return args.split(maxsplit=1)
+        if key in {"review_enable", "review_add", "review_remove"} and args:
+            return [args]
+        fields = args.split()
+        if key in {"mute", "unmute", "member_records", "recall"}:
+            # Some adapters represent @ only in the mentions array.
+            if not args.startswith(("@", "<@")):
+                mentions = self._raw_data(event).get("mentions") or getattr(
+                    event.message_obj.raw_message, "mentions", None
+                )
+                if any(
+                    not (item.get("bot") or item.get("is_you"))
+                    if isinstance(item, dict)
+                    else not (getattr(item, "bot", False) or getattr(item, "is_you", False))
+                    for item in mentions or []
+                ):
+                    fields.insert(0, "@")
+            limits = {
+                "mute": (2, 2),
+                "unmute": (1, 1),
+                "member_records": (1, 2),
+                "recall": (0, 2),
+            }
+            low, high = limits[key]
+        elif key == "joins":
+            low, high = 0, 1
+        elif not COMMANDS[key].usage:
+            low, high = 0, 0
+        else:
+            low, high = 1, 1
+        if not low <= len(fields) <= high:
+            raise ValueError(f"用法：{self.commands.current.help_line(key)}")
+        return fields
+
+    async def _manage_action(
+        self, event: AstrMessageEvent, group: str, action: str, name: str, args: str
+    ):
         payload = {"action": action}
         if action == "settings" and not args:
             options = self.management.settings
             yield event.plain_result(
-                f"全局拉黑踢出：{'开' if options['kick_enabled'] else '关'}，"
+                f"全局拉黑会立即尝试踢出当前群成员。后续发言自动踢出：{'开' if options['kick_enabled'] else '关'}，"
                 f"联动撤回：{'开' if options['recall_enabled'] else '关'}，"
                 f"每人最多 {options['recall_count']} 条。\n"
-                "用法：/黑名单设置 开 关 5 确认（踢出、撤回、每人条数，适用于全部已绑定群）"
+                f"用法：/{name} 开 关 5（发言踢出、撤回、每人条数，适用于全部已绑定群）"
             )
             return
         if action in {"members", "recent", "announcements", "global_list", "blacklist"}:
             payload["cursor"] = args
         else:
-            if action != "member":
-                parts = args.rsplit(None, 1)
-                self._confirm(parts[-1] if parts else "")
-                args = parts[0] if len(parts) == 2 else ""
-                payload["confirmed"] = True
+            if action not in {"member", "at_all"}:
+                args = re.sub(r"(?:^|\s+)确认$", "", args)
             if action == "settings":
                 options = re.fullmatch(r"(开|关)\s+(开|关)\s+([0-9]{1,2})", args)
                 if not options:
-                    raise ValueError("用法：/黑名单设置 开 关 5 确认（踢出、撤回、每人条数）")
+                    raise ValueError(f"用法：/{name} 开 关 5（发言踢出、撤回、每人条数）")
                 payload.update(kick_enabled=options[1] == "开", recall_enabled=options[2] == "开",
                                recall_count=int(options[3]))
             elif action == "at_all":
                 payload["content"] = args
             else:
                 if not args or args.startswith(("@", "<@")):
+                    if len(args.split()) > 1:
+                        raise ValueError(f"用法：/{name} @成员")
                     members = [self._target_member(event, "@")]
                 else:
                     members = parse_openids(args, max_items=20)
@@ -6718,7 +6754,7 @@ class QQGroupAdmin(Star):
         for result in self._results(event, self._without_qq_mentions("\n".join(lines))):
             yield result
 
-    @qq_admin_command("群信息")
+    @guarded
     async def group_info(self, event: AstrMessageEvent):
         """查询当前群基本信息。"""
         _, group_openid, member_openid = self._context(event)
@@ -6750,7 +6786,7 @@ class QQGroupAdmin(Star):
             )
         )
 
-    @qq_admin_command("成员记录")
+    @guarded
     async def member_records(
         self,
         event: AstrMessageEvent,
@@ -6824,7 +6860,7 @@ class QQGroupAdmin(Star):
         for result in self._results(event, "\n".join(lines)):
             yield result
 
-    @qq_admin_command("上传群文件")
+    @guarded
     async def upload_group_file(
         self,
         event: AstrMessageEvent,
@@ -6843,7 +6879,7 @@ class QQGroupAdmin(Star):
         kind = labels[infer_group_file_type(url, file_name)]
         yield event.plain_result(f"群{kind}已发送。")
 
-    @qq_admin_command("同步指令面板")
+    @guarded
     async def sync_command_panel(self, event: AstrMessageEvent):
         """创建或更新由本插件管理的 QQ 原生群指令面板。"""
         self._context(event)
@@ -6851,6 +6887,10 @@ class QQGroupAdmin(Star):
 
     async def _sync_command_panel(self, api: QQGroupAPI) -> str:
         async with self._command_panel_lock:
+            panel = copy.deepcopy(COMMAND_PANEL)
+            for item in panel["items"]:
+                key = DEFAULT_NAMES[item["name"].removeprefix("/")]
+                item["name"] = "/" + self.commands.current.name(key)
             records = []
             cursor = ""
             seen_cursors = {""}
@@ -6899,14 +6939,14 @@ class QQGroupAdmin(Star):
                 panel_id = str(managed[0].get("panel_id") or "").strip()
                 if not panel_id:
                     raise RuntimeError("QQ API 未返回指令面板 ID")
-                await api.update_panel(panel_id, COMMAND_PANEL)
+                await api.update_panel(panel_id, panel)
                 action = "更新"
             else:
-                await api.create_group_panel(COMMAND_PANEL)
+                await api.create_group_panel(panel)
                 action = "创建"
         return f"已{action} QQ 原生群指令面板，共 {len(COMMAND_PANEL['items'])} 条命令。"
 
-    @qq_group_command("审核设置")
+    @guarded
     async def review_settings(self, event: AstrMessageEvent):
         """发送仅 QQ 群主或管理员可操作的审核设置按钮。"""
         _, group_openid, _ = self._context(event)
@@ -7419,7 +7459,7 @@ class QQGroupAdmin(Star):
         await asyncio.sleep(min(delay, QQ_RECALL_SAFE_DELAY_SECONDS))
         await self._recall_messages(QQGroupAPI(client), group_openid, [message_id])
 
-    @qq_admin_command("机器人状态")
+    @guarded
     async def bot_state(self, event: AstrMessageEvent):
         """查询机器人在当前群的状态。"""
         _, group_openid, _ = self._context(event)
@@ -7451,7 +7491,7 @@ class QQGroupAdmin(Star):
             )
         )
 
-    @qq_admin_command("申请列表")
+    @guarded
     async def join_list(
         self,
         event: AstrMessageEvent,
@@ -7527,16 +7567,20 @@ class QQGroupAdmin(Star):
 
         next_cursor = str(data.get("next_cursor") or "")
         if next_cursor:
-            lines.append(f"\n下一页：/申请列表 {self._markdown_text(next_cursor)}")
+            name = self._markdown_text(self.commands.current.name("joins"))
+            lines.append(f"\n下一页：/{name} {self._markdown_text(next_cursor)}")
         message_id = str(getattr(event.message_obj, "message_id", "") or "")
         try:
-            await self._send_group_markdown(
-                self._client(event),
+            client = self._client(event)
+            sent = await self._send_group_markdown(
+                client,
                 group_openid,
                 "\n".join(lines),
                 keyboard={"content": {"rows": rows}},
                 message_id=message_id,
+                policy_auto_recall=False,
             )
+            self._schedule_policy_recall(client, group_openid, sent, event=event)
         except Exception as exc:
             detail = self._plain_text(exc, 240)
             self.logger.warning("发送审批按钮失败：%s", exc)
@@ -7547,7 +7591,7 @@ class QQGroupAdmin(Star):
         if hasattr(event, "stop_event"):
             event.stop_event()
 
-    @qq_admin_command("禁言状态")
+    @guarded
     async def mute_state(self, event: AstrMessageEvent):
         """查询全员规则和当前成员禁言。"""
         _, group_openid, _ = self._context(event)
@@ -7642,18 +7686,21 @@ class QQGroupAdmin(Star):
         if hasattr(event, "stop_event"):
             event.stop_event()
         try:
-            await self._send_group_notice(
-                self._client(event),
+            client = self._client(event)
+            sent = await self._send_group_notice(
+                client,
                 group_openid,
                 template,
                 member_openid=member_openid,
                 message_id=message_id,
+                policy_auto_recall=False,
             )
+            self._schedule_policy_recall(client, group_openid, sent, event=event)
         except Exception as exc:  # noqa: BLE001 - mute already succeeded
             self.logger.warning("发送禁言成功回复失败：%s", exc)
         return None
 
-    @qq_admin_command("禁言")
+    @guarded
     async def mute_member(
         self,
         event: AstrMessageEvent,
@@ -7671,28 +7718,7 @@ class QQGroupAdmin(Star):
         if result is not None:
             yield result
 
-    @qq_admin_regex(r"^/?禁言(?=<@!?[^>]+>|@\S+)")
-    async def mute_member_compact(self, event: AstrMessageEvent):
-        """兼容命令与 @成员 之间不留空格。"""
-        match = re.fullmatch(
-            r"/?禁言(?:<@!?[^>]+>|@\S+)\s+(\S+)",
-            event.get_message_str().strip(),
-        )
-        if not match:
-            raise ValueError("用法：/禁言@成员 <60|30m|2h|7d>")
-        member, expire_at = await self._set_mute(event, "@", match.group(1))
-        result = await self._send_mute_success(
-            event,
-            member,
-            match.group(1),
-            expire_at,
-        )
-        if hasattr(event, "stop_event"):
-            event.stop_event()
-        if result is not None:
-            yield result
-
-    @qq_admin_command("解禁")
+    @guarded
     async def mute_remove(self, event: AstrMessageEvent, member_openid: str = ""):
         """立即解除成员禁言。"""
         _, group_openid, _ = self._context(event)
@@ -7701,19 +7727,6 @@ class QQGroupAdmin(Star):
             group_openid,
             [{"op": "del", "member_openid": member, "mute_expire_at": ""}],
         )
-        yield event.plain_result("已解除禁言。")
-
-    @qq_admin_regex(r"^/?解禁(?=<@!?[^>]+>|@\S+)")
-    async def mute_remove_compact(self, event: AstrMessageEvent):
-        """兼容命令与 @成员 之间不留空格。"""
-        _, group_openid, _ = self._context(event)
-        member = self._target_member(event, "@")
-        await self._api(event).set_member_mutes(
-            group_openid,
-            [{"op": "del", "member_openid": member, "mute_expire_at": ""}],
-        )
-        if hasattr(event, "stop_event"):
-            event.stop_event()
         yield event.plain_result("已解除禁言。")
 
     async def _recall_recent(
@@ -7762,7 +7775,7 @@ class QQGroupAdmin(Star):
             parts.append(f"缓存不足 {missing} 条")
         return "；".join(parts) + "。"
 
-    @qq_admin_command("撤回")
+    @guarded
     async def recall_recent_messages(
         self,
         event: AstrMessageEvent,
@@ -7774,19 +7787,6 @@ class QQGroupAdmin(Star):
             await self._recall_recent(event, target_or_count, count)
         )
 
-    @qq_admin_regex(r"^/?撤回(?=<@!?[^>]+>|@\S+)")
-    async def recall_recent_messages_compact(self, event: AstrMessageEvent):
-        """兼容命令与 @成员 之间不留空格。"""
-        match = re.fullmatch(
-            r"/?撤回(?:<@!?[^>]+>|@\S+)(?:\s+(\d+))?",
-            event.get_message_str().strip(),
-        )
-        if not match:
-            raise ValueError("用法：/撤回@成员 [1-50]")
-        yield event.plain_result(
-            await self._recall_recent(event, "@", match.group(1) or "1")
-        )
-
     async def _whole_mute_capability(self, event: AstrMessageEvent) -> str:
         _, group_openid, _ = self._context(event)
         state = await self._api(event).get_mute_state(group_openid)
@@ -7796,12 +7796,12 @@ class QQGroupAdmin(Star):
             f"没有写入全体禁言或解禁的接口。当前全员模式：{mode}。"
         )
 
-    @qq_admin_command("全体禁言")
+    @guarded
     async def mute_all(self, event: AstrMessageEvent):
         """报告 QQ 官方群接口的全员禁言写入能力。"""
         yield event.plain_result(await self._whole_mute_capability(event))
 
-    @qq_admin_command("全体解禁")
+    @guarded
     async def unmute_all(self, event: AstrMessageEvent):
         """报告 QQ 官方群接口的全员解禁写入能力。"""
         yield event.plain_result(await self._whole_mute_capability(event))
@@ -9173,7 +9173,7 @@ class QQGroupAdmin(Star):
         self._save_config()
         return {"group_openid": group_openid}
 
-    @qq_admin_command("自动审核状态")
+    @guarded
     async def auto_review_state(self, event: AstrMessageEvent):
         """查询当前群的两种自动审核状态。"""
         _, group_openid, _ = self._context(event)
@@ -9218,7 +9218,7 @@ class QQGroupAdmin(Star):
             )
         yield event.plain_result("\n".join(lines))
 
-    @qq_admin_command("自动审核开启")
+    @guarded
     async def auto_review_enable(self, event: AstrMessageEvent, users: str):
         """为当前群开启 QQ 号码白名单自动审核。"""
         numbers = parse_qq_numbers(users)
@@ -9257,7 +9257,7 @@ class QQGroupAdmin(Star):
             f"{scan_result}"
         )
 
-    @qq_admin_command("自动审核添加")
+    @guarded
     async def auto_review_add(self, event: AstrMessageEvent, users: str):
         """向当前群自动审核策略添加 QQ 号码。"""
         numbers = parse_qq_numbers(users)
@@ -9285,7 +9285,7 @@ class QQGroupAdmin(Star):
             f"{scan_result}"
         )
 
-    @qq_admin_command("自动审核移除")
+    @guarded
     async def auto_review_remove(self, event: AstrMessageEvent, users: str):
         """从当前群自动审核策略移除 QQ 号码。"""
         numbers = parse_qq_numbers(users)
@@ -9311,14 +9311,12 @@ class QQGroupAdmin(Star):
             f"{self._value(data.get('whitelist_user_count'))} 人。"
         )
 
-    @qq_admin_command("自动审核同步")
+    @guarded
     async def auto_review_sync(
         self,
         event: AstrMessageEvent,
-        confirmation: str,
     ):
         """将当前群 WebUI 配置同步到 QQ 官方策略。"""
-        self._confirm(confirmation)
         _, group_openid, _ = self._context(event)
         entry = self._group_config(group_openid, required=True)
         result = await self._sync_group_config(
@@ -9329,14 +9327,12 @@ class QQGroupAdmin(Star):
         )
         yield event.plain_result(f"配置已同步：{result}")
 
-    @qq_admin_command("自动审核关闭")
+    @guarded
     async def auto_review_close(
         self,
         event: AstrMessageEvent,
-        confirmation: str,
     ):
-        """删除当前群自动审核策略，需要确认。"""
-        self._confirm(confirmation)
+        """删除当前群自动审核策略。"""
         api, group_openid, strategy = await self._auto_strategy(
             event,
             required=True,

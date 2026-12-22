@@ -67,12 +67,14 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
             "GET", "/v2/groups/group-1/members?cursor=abc"
         )
         for row in rows:
-            await self.manage(
-                "kick",
-                member_openids=["user", row["member_openid"]],
-                confirmed=True,
-                error=400,
-            )
+            for action in ("kick", "global_add"):
+                await self.manage(
+                    action,
+                    member_openids=["user", row["member_openid"]],
+                    confirmed=True,
+                    error=400,
+                )
+        self.assertFalse(self.plugin.management.records)
         self.request.assert_awaited_once()
         self.request.return_value = {"member_openid": "d", "username": "甲"}
         self.assertEqual(
@@ -183,7 +185,10 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
             recall_count=3,
             confirmed=True,
         )
-        await self.manage("global_add", **targets)
+        self.request.return_value = {"remove_members_result": "success"}
+        self.plugin._moderation.record_message("group-1", "a", "recent", "member")
+        result = await self.manage("global_add", **targets)
+        self.assertIn("已踢出 2 人", result["message"])
         restored = suite.module.GroupManagement(self.plugin)
         restored.load(self.plugin._kv[suite.module.BLOCKLIST_KEY])
         self.assertEqual(set(restored.records), {"a", "b"})
@@ -194,6 +199,55 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             (await self.manage("blacklist"))["users"], [{"member_openid": "b"}]
         )
+        self.request.assert_awaited_once_with(
+            "POST",
+            "/v2/groups/group-1/batch_remove_members",
+            body={"member_openids": ["a", "b"]},
+        )
+
+    async def test_global_add_kicks_now_and_respects_later_kick_switch(self):
+        self.plugin.config["auto_review_groups"].append(
+            {"group_openid": "other", "platform_id": "platform-1"}
+        )
+        self.plugin.management.observe("group-1", "first", {"union_openid": "u"})
+        self.assertFalse(self.plugin.management.settings["kick_enabled"])
+
+        async def verify_saved_before_kick(*_args, **_kwargs):
+            self.assertIn(
+                "first", self.plugin._kv[suite.module.BLOCKLIST_KEY]["records"]
+            )
+            return {"remove_members_result": "success"}
+
+        self.request.side_effect = verify_saved_before_kick
+        result = await self.manage(
+            "global_add", member_openids=["first"], confirmed=True
+        )
+        self.assertIn("已踢出 1 人", result["message"])
+        self.request.assert_awaited_once_with(
+            "POST",
+            "/v2/groups/group-1/batch_remove_members",
+            body={"member_openids": ["first"]},
+        )
+        self.request.reset_mock(side_effect=True)
+        event = self.message("second", "other", "new", "u")
+        await self.plugin.audit_group_message(event)
+        self.assertTrue(event.stopped)
+        self.request.assert_awaited_once_with("DELETE", "/v2/groups/other/messages/new")
+
+    async def test_offline_global_add_keeps_record_and_reports_no_kick(self):
+        self.plugin._platform_clients = dict
+        result = await self.manage("global_add", member_openids=["a"], confirmed=True)
+        self.assertIn("已保存", result["message"])
+        self.assertIn("未踢出", result["message"])
+        self.plugin._client = Mock(side_effect=RuntimeError("客户端离线"))
+        result = await self.plugin.management.run(
+            "group-1",
+            {"action": "global_add", "member_openids": ["b"], "confirmed": True},
+            event=suite.FakeEvent(self.client),
+        )
+        self.assertIn("已保存", result["message"])
+        self.assertIn("未踢出", result["message"])
+        self.assertEqual(set(self.plugin.management.records), {"a", "b"})
         self.request.assert_not_awaited()
 
     async def test_failed_save_does_not_change_active_lists(self):
@@ -208,7 +262,7 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
     async def test_global_add_keeps_record_when_qq_rejects_kick(self):
         await self.manage(
             "settings",
-            kick_enabled=True,
+            kick_enabled=False,
             recall_enabled=True,
             recall_count=1,
             confirmed=True,
@@ -302,6 +356,9 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
     async def command(self, text, mentions=None):
         event = suite.FakeEvent(self.client, text)
         event.message_obj.raw_message.mentions = mentions or []
+        event.message_obj.raw_message.author.member_role = "admin"
+        self.command_index = getattr(self, "command_index", 0) + 1
+        event.message_obj.message_id = f"cmd-{self.command_index}"
         return "\n".join([value async for value in self.plugin.manage_command(event)])
 
     def message(self, member, group, message_id, union="", role="member"):
@@ -334,11 +391,11 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
             self.message("first", "group-1", "old", "union")
         )
         self.request.return_value = {"remove_members_result": "success"}
-        self.assertIn("确认", await self.command("/全局拉黑 first"))
-        self.assertIn("自己", await self.command("/踢人 admin-1 确认"))
-        self.assertIn("已保存", await self.command("/黑名单设置 开 开 2 确认"))
+        self.assertIn("恰好提及", await self.command("/全局拉黑"))
+        self.assertIn("自己", await self.command("/踢人 admin-1"))
+        self.assertIn("已保存", await self.command("/黑名单设置 开 开 2"))
         self.request.assert_not_awaited()
-        result = await self.command("/全局拉黑@同名 确认", [{"member_openid": "first"}])
+        result = await self.command("/全局拉黑@同名", [{"member_openid": "first"}])
         self.assertIn("已踢出 1 人", result)
         self.assertIn("first", await self.command("/全局黑名单"))
         self.assertEqual(self.request.await_count, 2)
@@ -373,7 +430,7 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
             ],
         )
         self.assertIn("已踢出", self.plugin._violation_records[-1]["reason"])
-        self.assertIn("共 0 人", await self.command("/全局解黑 first 确认"))
+        self.assertIn("共 0 人", await self.command("/全局解黑 first"))
         await self.plugin.audit_group_message(
             self.message("second", "other", "after", "union")
         )
@@ -383,10 +440,16 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
         self.plugin.config.update(
             global_ai_input_block_enabled=True, global_ai_input_block_keywords="内容"
         )
-        await self.command("/黑名单设置 关 关 3 确认")
-        await self.command("/全局拉黑 first 确认")
-        await self.command("/黑名单设置 开 关 3 确认")
         self.request.return_value = {"remove_members_result": "success"}
+        await self.command("/黑名单设置 关 关 3")
+        await self.command("/全局拉黑 first")
+        await self.command("/黑名单设置 开 关 3")
+        self.request.assert_awaited_once_with(
+            "POST",
+            "/v2/groups/group-1/batch_remove_members",
+            body={"member_openids": ["first"]},
+        )
+        self.request.reset_mock()
         event = self.message("first", "group-1", "blocked", "union")
         await self.plugin.block_ai_input(event)
         self.assertTrue(event.stopped)
@@ -402,8 +465,9 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_only_verified_binding_not_claimed_uid_links_groups(self):
-        await self.command("/黑名单设置 关 关 1 确认")
-        await self.command("/全局拉黑 first 确认")
+        self.request.return_value = {"remove_members_result": "success"}
+        await self.command("/黑名单设置 关 关 1")
+        await self.command("/全局拉黑 first")
         self.plugin._uid_bindings["123"] = {
             "members": {"group-1": "first", "other": "second"}
         }
@@ -423,23 +487,29 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
             await self.plugin._find_strategy(api, "group-1")
 
     async def test_mentions_supply_identity_without_prior_message(self):
-        await self.command("/黑名单设置 关 关 2 确认")
+        self.request.return_value = {"remove_members_result": "success"}
+        await self.command("/黑名单设置 关 关 2")
         mention = {
             "member_openid": "a",
             "union_openid": "UNION",
             "member_nickname": "甲",
         }
-        await self.command("/全局拉黑 @甲 确认", [mention])
+        await self.command("/全局拉黑 @甲", [mention])
         management = self.plugin.management
         self.assertEqual(management.match("other", "b", "union"), "a")
         self.assertEqual(management.records["a"]["username"], "甲")
         protected = dict(mention, member_openid="c", member_role="owner")
-        self.assertIn("群主", await self.command("/踢出 @群主 确认", [protected]))
-        self.request.assert_not_awaited()
+        self.assertIn("群主", await self.command("/踢出 @群主", [protected]))
+        self.request.assert_awaited_once_with(
+            "POST",
+            "/v2/groups/group-1/batch_remove_members",
+            body={"member_openids": ["a"]},
+        )
 
     async def test_bound_alias_update_keeps_source_through_reload(self):
-        await self.command("/黑名单设置 关 关 1 确认")
-        await self.command("/全局拉黑 first 确认")
+        self.request.return_value = {"remove_members_result": "success"}
+        await self.command("/黑名单设置 关 关 1")
+        await self.command("/全局拉黑 first")
         self.plugin.config["auto_review_groups"].append(
             {"group_openid": "other", "platform_id": "platform-1"}
         )
@@ -465,17 +535,32 @@ class ManagementPageTest(unittest.IsolatedAsyncioTestCase):
             confirmed=True,
         )
         self.assertFalse(self.plugin.management.records)
-        self.request.assert_not_awaited()
+        self.assertEqual(
+            self.request.await_args_list,
+            [
+                call(
+                    "POST",
+                    f"/v2/groups/{group}/batch_remove_members",
+                    body={"member_openids": [member]},
+                )
+                for group, member in (("group-1", "first"), ("other", "second"))
+            ],
+        )
 
     async def test_repeated_identity_and_invalid_legacy_data(self):
+        self.request.return_value = {"remove_members_result": "success"}
         management = self.plugin.management
         management.load({"records": {"bad": {"member_openid": "bad"}, "invalid": None}})
         self.assertFalse(management.records)
-        await self.command("/黑名单设置 关 关 1 确认")
+        await self.command("/黑名单设置 关 关 1")
         for member in ("a", "b"):
             management.observe("group-1", member, {"union_openid": "u"})
         await self.manage("global_add", member_openids=["a", "b"], confirmed=True)
         self.assertEqual(len(management.records), 1)
         await self.manage("global_del", member_openids=["b"], confirmed=True)
         self.assertFalse(management.records)
-        self.request.assert_not_awaited()
+        self.request.assert_awaited_once_with(
+            "POST",
+            "/v2/groups/group-1/batch_remove_members",
+            body={"member_openids": ["a", "b"]},
+        )
