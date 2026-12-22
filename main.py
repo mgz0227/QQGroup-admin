@@ -46,6 +46,7 @@ from .image_ocr import (
     normalize_vision_image_ref,
     ocr_image_url,
 )
+from .management import BLOCKLIST_KEY, GroupManagement
 from .moderation import ModerationWindows, normalize_message, valid_state_dict
 from .qq_api import (
     QQAPIError,
@@ -518,6 +519,11 @@ class QQGroupAdmin(Star):
     HELP = """QQ 群聊管理命令
 /群信息
 /成员记录 <成员OpenID|@成员> [1-10]
+/群成员 [游标]、/最近发言 [游标]、/成员信息 @成员、/群公告 [游标]
+/踢出 @成员 确认、/本群拉黑 @成员 确认、/本群解黑 @成员 确认
+/全局拉黑 @成员 确认、/全局解黑 <成员OpenID> 确认
+/本群黑名单、/全局黑名单、/黑名单设置 [踢出开关] [撤回开关] [条数] 确认
+/全体提醒 <内容> 确认
 /上传群文件 <URL> [文件名]
 /机器人状态
 /申请列表 [游标]
@@ -626,6 +632,7 @@ class QQGroupAdmin(Star):
         self._ai_warning_at = 0.0
         self._migrate_config()
         self._web = GroupAdminWeb(self, context)
+        self.management = GroupManagement(self)
 
     def _migrate_config(self) -> None:
         changed = False
@@ -1185,6 +1192,8 @@ class QQGroupAdmin(Star):
 
     async def _load_state(self) -> None:
         getter = getattr(self, "get_kv_data", None)
+        if getter:
+            self.management.load(await getter(BLOCKLIST_KEY, {}))
         value = await getter(STATE_KEY, {}) if getter else {}
         if not isinstance(value, dict):
             self.logger.warning("QQ群管理持久状态格式错误，已忽略")
@@ -1458,9 +1467,8 @@ class QQGroupAdmin(Star):
 
     def _context(self, event: AstrMessageEvent) -> tuple[Any, str, str]:
         raw = event.message_obj.raw_message
-        group_openid = str(getattr(raw, "group_openid", "") or "")
-        author = getattr(raw, "author", None)
-        member_openid = str(getattr(author, "member_openid", "") or "")
+        group_openid = str(getattr(raw, "group_openid", "") or self._raw_data(event).get("group_openid") or "")
+        member_openid = str(self._author(event).get("member_openid") or "")
         if not group_openid or not member_openid:
             raise ValueError("当前会话是 QQ 频道而不是 QQ 群聊")
         return raw, group_openid, member_openid
@@ -1483,10 +1491,21 @@ class QQGroupAdmin(Star):
     @staticmethod
     def _mention(member_openid: str) -> str:
         value = str(member_openid or "").strip()
-        if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value):
+        if value.lower() in {"all", "everyone"} or not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,128}", value
+        ):
             return ""
-        # QQ group mentions are parsed from Markdown content by current clients.
-        return f"<@{value}>"
+        return f'<qqbot-at-user id="{value}" />'
+
+    @staticmethod
+    def _without_qq_mentions(text: str) -> str:
+        # Only trusted At components and {at_user} can introduce mentions.
+        return re.sub(
+            r"<qqbot-at-(?:user|everyone)\b[^>]*>|<@!?[\w-]+>|@everyone\b",
+            "",
+            text,
+            flags=re.IGNORECASE,
+        )
 
     def _next_outbound_message_seq(self) -> int:
         self._outbound_message_seq += 1
@@ -1581,7 +1600,11 @@ class QQGroupAdmin(Star):
 
         platform_name = str(event.get_platform_name() or "").strip().lower()
         raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
-        group_openid = str(getattr(raw, "group_openid", "") or "")
+        group_openid = str(
+            getattr(raw, "group_openid", "")
+            or (raw.get("group_openid") if isinstance(raw, dict) else "")
+            or ""
+        )
         post_send_one = getattr(event, "_post_send_one", None)
         if (
             platform_name not in QQ_PLATFORM_NAMES
@@ -1601,7 +1624,12 @@ class QQGroupAdmin(Star):
             *args: Any,
             **kwargs: Any,
         ) -> Any:
-            self._render_qq_at_markdown(event, message_to_send)
+            rendered = self._qq_mention_chain(message_to_send)
+            if rendered is not None:
+                message_to_send.chain = rendered
+                message_to_send.use_markdown_ = True
+                if getattr(event, "send_buffer", None) is not None:
+                    event.send_buffer.use_markdown_ = True
             sent = await post_send_one(message_to_send, *args, **kwargs)
             if client is not None:
                 try:
@@ -1611,37 +1639,52 @@ class QQGroupAdmin(Star):
             return sent
 
         event._post_send_one = send_and_schedule
+        # AstrBot reuses plain_text as content if QQ rejects native Markdown.
+        # Keep mentions in payload.markdown only, never in the text fallback.
+        fallback = getattr(event, "_send_with_markdown_fallback", None)
+        if callable(fallback):
+
+            async def send_with_plain_fallback(send_func, payload, plain_text, *args, **kwargs):
+                if payload.get("markdown") and "<qqbot-at-user" in (plain_text or ""):
+                    plain_text = self._without_qq_mentions(plain_text).strip()
+                if args:
+                    return await fallback(send_func, payload, plain_text, *args, **kwargs)
+                return await fallback(
+                    send_func=send_func,
+                    payload=payload,
+                    plain_text=plain_text,
+                    **kwargs,
+                )
+
+            event._send_with_markdown_fallback = send_with_plain_fallback
         event._qqgroup_admin_recall_wrapped = True
 
-    def _render_qq_at_markdown(self, event: AstrMessageEvent, message: Any) -> None:
+    def _qq_mention_chain(self, message: Any) -> list[Any] | None:
+        """Render user At components in text replies, leaving rich chains to QQ."""
         chain = getattr(message, "chain", None)
-        if not isinstance(chain, list):
-            return
+        if not isinstance(chain, (list, tuple)) or not any(
+            self._is_user_at_component(part) for part in chain
+        ):
+            return None
         rendered = []
-        changed = False
+        plain = []
         for component in chain:
             if isinstance(component, getattr(Comp, "Plain", ())):
-                rendered.append(component)
-                continue
-            if self._is_user_at_component(component):
+                plain.append(component.text)
+            elif self._is_user_at_component(component):
                 mention = self._mention(getattr(component, "qq", ""))
                 if mention:
+                    if plain:
+                        rendered.append(Comp.Plain(self._without_qq_mentions("".join(plain))))
+                        plain.clear()
                     rendered.append(Comp.Plain(mention))
-                    changed = True
-                    continue
-                return
-            if type(component).__name__ == "Reply":
+            elif type(component).__name__ == "Reply":
                 rendered.append(component)
-                continue
-            # Unknown rich components must retain the adapter's normal path.
-            return
-        if not changed:
-            return
-        message.chain = rendered
-        message.use_markdown_ = True
-        send_buffer = getattr(event, "send_buffer", None)
-        if send_buffer is not None:
-            send_buffer.use_markdown_ = True
+            else:
+                return None
+        if plain:
+            rendered.append(Comp.Plain(self._without_qq_mentions("".join(plain))))
+        return rendered
 
     @staticmethod
     def _is_user_at_component(component: Any) -> bool:
@@ -1650,30 +1693,6 @@ class QQGroupAdmin(Star):
         return isinstance(component, at_type) and not (
             at_all_type and isinstance(component, at_all_type)
         )
-
-    def _session_markdown_text(self, message: Any) -> str:
-        """Render only a text/At/Reply session chain for QQ Markdown."""
-
-        chain = getattr(message, "chain", None)
-        if not isinstance(chain, (list, tuple)):
-            return ""
-        parts: list[str] = []
-        changed = False
-        for component in chain:
-            if isinstance(component, getattr(Comp, "Plain", ())):
-                parts.append(str(getattr(component, "text", "") or ""))
-                continue
-            if self._is_user_at_component(component):
-                mention = self._mention(getattr(component, "qq", ""))
-                if not mention:
-                    return ""
-                parts.append(mention)
-                changed = True
-                continue
-            if type(component).__name__ == "Reply":
-                continue
-            return ""
-        return "".join(parts) if changed else ""
 
     @staticmethod
     def _is_group_session(session: Any) -> bool:
@@ -1703,13 +1722,18 @@ class QQGroupAdmin(Star):
         if not self._is_group_session(session):
             return False
         group_openid = str(getattr(session, "session_id", "") or "").strip()
-        text = self._session_markdown_text(message_chain)
-        if not group_openid or not text:
+        if not group_openid:
             return False
         scene_map = getattr(platform, "_session_scene", None)
         scene = scene_map.get(group_openid) if isinstance(scene_map, dict) else ""
         if scene and scene != "group":
             return False
+        rendered = self._qq_mention_chain(message_chain)
+        if rendered is None:
+            return False
+        text = "".join(part.text for part in rendered if isinstance(part, Comp.Plain))
+        if not text.strip():
+            raise ValueError("没有可发送的 QQ 群成员艾特或正文")
         try:
             client = platform.get_client()
         except Exception:  # noqa: BLE001 - adapter compatibility
@@ -1723,20 +1747,16 @@ class QQGroupAdmin(Star):
         )
         if not previous_id and not allow_proactive:
             return False
-        try:
-            sent = await self._send_group_markdown(
-                client,
-                group_openid,
-                text,
-                message_id="" if allow_proactive else previous_id,
-                msg_seq=self._next_outbound_message_seq(),
-                policy_auto_recall=False,
-            )
-        except Exception as exc:  # noqa: BLE001 - retain adapter fallback path
-            self.logger.warning("QQ 会话艾特 Markdown 发送失败，回退平台发送：%s", exc)
-            return False
+        sent = await self._send_mention_markdown(
+            client,
+            group_openid,
+            text,
+            message_id="" if allow_proactive else previous_id,
+            msg_seq=self._next_outbound_message_seq(),
+            policy_auto_recall=False,
+        )
         sent_id = str(
-            sent.get("id") if isinstance(sent, dict) else getattr(sent, "id", "") or ""
+            (sent.get("id") if isinstance(sent, dict) else getattr(sent, "id", "")) or ""
         )
         if sent_id:
             remember = getattr(platform, "remember_session_message_id", None)
@@ -1760,7 +1780,7 @@ class QQGroupAdmin(Star):
         if not group_openid or not self._is_group_session(session):
             return
         sent_id = str(
-            sent.get("id") if isinstance(sent, dict) else getattr(sent, "id", "") or ""
+            (sent.get("id") if isinstance(sent, dict) else getattr(sent, "id", "")) or ""
         )
         if not sent_id:
             current_id = self._platform_session_message_id(platform, group_openid)
@@ -1803,6 +1823,19 @@ class QQGroupAdmin(Star):
             bound_platform: Any = platform,
             previous_sender: Any = existing,
         ) -> Any:
+            # With isolated conversations the session is senderID_groupID.
+            # Only resolve to a group actually known to this QQ adapter.
+            if self._is_group_session(session):
+                session_id = str(getattr(session, "session_id", "") or "")
+                scenes = getattr(bound_platform, "_session_scene", None)
+                group_id = session_id.rsplit("_", 1)[-1]
+                if (
+                    isinstance(scenes, dict)
+                    and session_id not in scenes
+                    and scenes.get(group_id) == "group"
+                ):
+                    session = copy.copy(session)
+                    session.session_id = group_id
             if await self._send_session_mention(bound_platform, session, message_chain):
                 return None
             previous_id = self._platform_session_message_id(
@@ -1835,20 +1868,7 @@ class QQGroupAdmin(Star):
     ) -> Any:
         """Send a moderation notice without exposing raw QQ mention markup."""
 
-        text = str(text or "").strip()
-        if not text and not member_openid:
-            return None
-        if not member_openid:
-            text = text.replace("{at_user}", "").strip()
-            if not text:
-                return None
-            return await self._send_group_text(
-                client,
-                group_openid,
-                text,
-                message_id=message_id,
-                policy_auto_recall=policy_auto_recall,
-            )
+        text = self._without_qq_mentions(str(text or "")).strip()
         mention = self._mention(member_openid)
         if not mention:
             text = text.replace("{at_user}", "").strip()
@@ -1861,31 +1881,35 @@ class QQGroupAdmin(Star):
                 message_id=message_id,
                 policy_auto_recall=policy_auto_recall,
             )
-        rendered = text.replace("{at_user}", mention)
-        if rendered == text and mention not in rendered:
-            rendered = f"{mention} {text}".strip()
+        rendered = (
+            text.replace("{at_user}", mention)
+            if "{at_user}" in text
+            else f"{mention} {text}".strip()
+        )
         rendered = self._fit_notice_text(rendered, mention)
+        return await self._send_mention_markdown(
+            client,
+            group_openid,
+            rendered,
+            message_id=message_id,
+            policy_auto_recall=policy_auto_recall,
+        )
+
+    async def _send_mention_markdown(
+        self, client: Any, group_openid: str, rendered: str, **options: Any
+    ) -> Any:
         try:
-            return await self._send_group_markdown(
-                client,
-                group_openid,
-                rendered,
-                message_id=message_id,
-                policy_auto_recall=policy_auto_recall,
-            )
+            return await self._send_group_markdown(client, group_openid, rendered, **options)
+        except OSError:
+            # An ambiguous delivery must not trigger a second send.
+            raise
         except Exception as exc:  # noqa: BLE001 - permission fallback
             self.logger.debug("带艾特提示发送失败，降级为普通文本：%s", exc)
-            fallback = rendered.replace(mention, "").replace("{at_user}", "")
+            fallback = self._without_qq_mentions(rendered)
             fallback = re.sub(r"[ \t]{2,}", " ", fallback).strip()
             if not fallback:
                 return None
-            return await self._send_group_text(
-                client,
-                group_openid,
-                fallback,
-                message_id=message_id,
-                policy_auto_recall=policy_auto_recall,
-            )
+            return await self._send_group_text(client, group_openid, fallback, **options)
 
     @staticmethod
     def _fit_notice_text(text: str, mention: str, limit: int = 1000) -> str:
@@ -2006,7 +2030,7 @@ class QQGroupAdmin(Star):
         request: dict[str, Any] | None = None,
     ) -> bool:
         rules = self._welcome_rules_for_group(group_openid)
-        if not rules:
+        if not rules or self.management.match(group_openid, member_openid, str((request or {}).get("union_openid") or "")):
             return False
         pending_key = (group_openid, member_openid)
         if pending_key in self._welcome_inflight:
@@ -2146,7 +2170,7 @@ class QQGroupAdmin(Star):
         try:
             data = await QQGroupAPI(client).list_join_requests(
                 group_openid,
-                limit=100,
+                limit=50,
                 cursor=cursor,
             )
         except (QQAPIError, AttributeError, TypeError, ValueError, RuntimeError) as exc:
@@ -3041,12 +3065,18 @@ class QQGroupAdmin(Star):
         *,
         op: str,
         reject_reason: str = "",
+        token: str = "",
     ) -> None:
         # ponytail: one global pacer is enough at QQ's 60 QPM approval ceiling.
         async with self._approval_lock:
             wait = 1.05 - (time.monotonic() - self._last_approval_at)
             if wait > 0:
                 await asyncio.sleep(wait)
+            if token:
+                approval = self._approval_tokens.get(token)
+                if (not approval or approval[0] <= time.monotonic()
+                        or approval[1:] != (group_openid, member_openid, join_request_id)):
+                    raise ValueError("入群申请已处理或过期，请刷新")
             try:
                 await api.approve_join_request(
                     group_openid,
@@ -3121,6 +3151,7 @@ class QQGroupAdmin(Star):
                     member_openid,
                     join_request_id,
                     op=parts[2],
+                    token=parts[1],
                     reject_reason=reason if parts[2] == "decline" else "",
                 )
                 if parts[2] == "approve":
@@ -3190,19 +3221,24 @@ class QQGroupAdmin(Star):
         return True
 
     def _target_member(self, event: AstrMessageEvent, value: str) -> str:
-        raw, _, _ = self._context(event)
+        raw, group, _ = self._context(event)
         if not value.startswith(("@", "<@")):
             return parse_openids(value, max_items=1)[0]
 
         targets = []
-        for mention in getattr(raw, "mentions", None) or []:
+        mentions = self._raw_data(event).get("mentions") or getattr(raw, "mentions", None)
+        for mention in mentions or []:
             if isinstance(mention, dict):
-                member_openid = mention.get("member_openid")
-                is_bot = mention.get("is_you") is True
-            else:
-                member_openid = getattr(mention, "member_openid", None)
-                is_bot = getattr(mention, "is_you", False) is True
+                mention = SimpleNamespace(**mention)
+            member_openid = getattr(mention, "member_openid", None)
+            if getattr(mention, "scope", "") == "all" or member_openid == "all":
+                raise ValueError("不能将全体成员作为单个成员操作")
+            is_bot = getattr(mention, "is_you", False) or getattr(mention, "bot", False)
             if member_openid and not is_bot:
+                self.management.observe(group, str(member_openid), {
+                    key: getattr(mention, key, None)
+                    for key in ("username", "member_nickname", "member_role", "union_openid")
+                })
                 targets.append(str(member_openid))
         targets = list(dict.fromkeys(targets))
         if len(targets) != 1:
@@ -4027,7 +4063,7 @@ class QQGroupAdmin(Star):
         try:
             data = await api.list_join_requests(
                 group_openid,
-                limit=100,
+                limit=50,
                 cursor=cursor,
             )
         except QQAPIError:
@@ -4063,7 +4099,9 @@ class QQGroupAdmin(Star):
                 text, settings.get("global_reject_keywords", [])
             )
             keyword = matched_keyword(text, settings["reject_keywords"])
-            if global_keyword:
+            if self.management.match(group_openid, member_openid, str(request.get("union_openid") or "")):
+                op, reason = "decline", "未通过入群审核"
+            elif global_keyword:
                 op, reason = "decline", "验证消息包含全局拒绝关键词"
             elif keyword:
                 op, reason = "decline", "验证消息包含拒绝关键词"
@@ -4895,8 +4933,21 @@ class QQGroupAdmin(Star):
     @staticmethod
     def _raw_data(event: AstrMessageEvent) -> dict[str, Any]:
         raw = event.message_obj.raw_message
-        value = getattr(raw, "raw_data", None)
+        value = raw if isinstance(raw, dict) else getattr(raw, "raw_data", None)
         return value if isinstance(value, dict) else {}
+
+    @classmethod
+    def _author(cls, event: AstrMessageEvent) -> dict[str, Any]:
+        raw = event.message_obj.raw_message
+        author = getattr(raw, "author", None)
+        payload = cls._raw_data(event).get("author")
+        fields = dict(payload) if isinstance(payload, dict) else {}
+        for key in ("member_openid", "member_role", "username", "member_nickname", "union_openid", "bot"):
+            if key not in fields:
+                value = author.get(key) if isinstance(author, dict) else getattr(author, key, None)
+                if value is not None:
+                    fields[key] = value
+        return fields
 
     @staticmethod
     def _voice_asr_text(event: AstrMessageEvent) -> str:
@@ -4915,12 +4966,7 @@ class QQGroupAdmin(Star):
 
     @staticmethod
     def _message_role(event: AstrMessageEvent) -> str:
-        author = QQGroupAdmin._raw_data(event).get("author")
-        return (
-            str(author.get("member_role") or "member")
-            if isinstance(author, dict)
-            else "member"
-        )
+        return str(QQGroupAdmin._author(event).get("member_role") or "member")
 
     @staticmethod
     def _image_urls(event: AstrMessageEvent) -> list[str]:
@@ -5776,6 +5822,8 @@ class QQGroupAdmin(Star):
                     finally:
                         self._last_recall_at = time.monotonic()
             except QQAPIError as exc:
+                if exc.err_code in {40064009, 40064010, 40064011}:
+                    continue
                 failed.append(message_id)
                 self.logger.warning(
                     "撤回群消息失败：group=%s message=%s error=%s",
@@ -5815,26 +5863,11 @@ class QQGroupAdmin(Star):
     ) -> bool:
         if not values:
             return False
-        candidates = {member_openid}
-        raw = getattr(event.message_obj, "raw_message", None)
-        author = getattr(raw, "author", None)
-        union_openid = (
-            str(author.get("union_openid") or "").strip()
-            if isinstance(author, dict)
-            else str(getattr(author, "union_openid", "") or "").strip()
-        )
-        raw_data = self._raw_data(event)
-        if not union_openid and isinstance(raw_data.get("author"), dict):
-            union_openid = str(
-                raw_data["author"].get("union_openid") or ""
-            ).strip()
-        if union_openid:
-            candidates.add(union_openid)
-        uid = self._uid_for_member(group_openid, member_openid)
-        if uid:
-            candidates.add(uid)
+        candidates = {member_openid, str(self._author(event).get("union_openid") or "").strip()}
+        if any(item.isdecimal() for item in values):
+            candidates.add(self._uid_for_member(group_openid, member_openid))
         return bool(
-            {candidate.casefold() for candidate in candidates}
+            {candidate.casefold() for candidate in candidates if candidate}
             .intersection(value.casefold() for value in values)
         )
 
@@ -5849,41 +5882,64 @@ class QQGroupAdmin(Star):
         *,
         global_match: bool,
     ) -> None:
-        reason = (
-            "成员命中全局群聊黑名单，消息已撤回。"
-            if global_match
-            else "成员命中本群黑名单，消息已撤回。"
-        )
-        raw = getattr(event.message_obj, "raw_message", None)
-        author = getattr(raw, "author", None)
-        raw_author = self._raw_data(event).get("author")
-        raw_author = raw_author if isinstance(raw_author, dict) else {}
-        union_openid = (
-            str(author.get("union_openid") or "")
-            if isinstance(author, dict)
-            else str(getattr(author, "union_openid", "") or "")
-        ) or str(raw_author.get("union_openid") or "")
-        username = (
-            str(author.get("username") or "")
-            if isinstance(author, dict)
-            else str(getattr(author, "username", "") or "")
-        ) or str(raw_author.get("username") or "")
+        event.stop_event()
+        # Claim this delivery before any network I/O, including failed removals.
+        self._moderation.remember(delivery_key, True)
+        self._moderation.break_repeat(group_openid)
+        self._moderation.break_rate(group_openid, member_openid)
+        self._forget_welcome_request(group_openid, member_openid)
+        author = self._author(event)
+        union = str(author.get("union_openid") or "").strip()
+        api = self._api(event)
+        options = self.management.settings
+        kicked = ""
+        if global_match:
+            try:
+                await self.management.learn_union(member_openid, union)
+            except Exception as exc:
+                self.logger.warning("补充黑名单联合身份失败：%s", exc)
+            if options["kick_enabled"] and self._message_role(event) == "member":
+                kicked = await self.management.remove(api, group_openid, [member_openid])
+        recall = not global_match or options["recall_enabled"]
+        messages = [message_id]
+        if global_match and options["kick_enabled"]:
+            messages = self.management.messages(group_openid, [member_openid], message_id)
+        failed = await self._recall_messages(api, group_openid, messages) if recall else []
+        reason = "成员命中全局群聊黑名单" if global_match else "成员命中本群黑名单"
+        if recall:
+            reason += "，消息撤回失败" if message_id in failed else "，消息已撤回"
+            if len(messages) > 1:
+                reason += f"（共 {len(messages)} 条，失败 {len(failed)} 条）"
+        else:
+            reason += "，已关闭撤回"
+        if kicked:
+            reason += f"。{kicked}"
         text = str(event.get_message_str() or "").strip()
         voice_text = self._voice_asr_text(event)
         if voice_text and voice_text.casefold() not in text.casefold():
             text = f"{text}\n[语音转文字]\n{voice_text}".strip()
-        images = self._image_urls(event)
-        uid = self._uid_for_member(group_openid, member_openid)
-        if hasattr(event, "stop_event"):
-            event.stop_event()
-        try:
-            reply = settings[
-                "global_blacklist_reply" if global_match else "blacklist_reply"
-            ]
-            at_member = settings[
-                "global_blacklist_at" if global_match else "blacklist_at"
-            ]
-            if reply or at_member:
+        await self._record_uid_violation(
+            self._uid_binding_members.get((group_openid, member_openid), ""),
+            group_openid,
+            member_openid,
+            reason,
+            content=text or ("[图片]" * len(self._image_urls(event)) or "[非文本消息]"),
+            message_id=message_id,
+            action_member_openid=member_openid,
+            request={
+                "username": author.get("member_nickname") or author.get("username"),
+                "union_openid": union,
+            },
+            action=("recall_failed" if failed else "recall") if recall else (
+                "kick" if kicked.startswith("已踢出") else "record_only"
+            ),
+        )
+        if not recall or message_id in failed:
+            return
+        reply = settings["global_blacklist_reply" if global_match else "blacklist_reply"]
+        at_member = settings["global_blacklist_at" if global_match else "blacklist_at"]
+        if reply or at_member:
+            try:
                 await self._send_group_notice(
                     self._client(event),
                     group_openid,
@@ -5891,34 +5947,8 @@ class QQGroupAdmin(Star):
                     member_openid=member_openid if at_member or "{at_user}" in reply else "",
                     message_id=message_id,
                 )
-        except Exception as exc:  # noqa: BLE001 - warning must not reopen message
-            self.logger.warning("发送黑名单提示失败：%s", exc)
-        failed = await self._recall_messages(
-            self._api(event), group_openid, [message_id]
-        )
-        record_reason = (
-            reason.replace("已撤回", "撤回失败")
-            if failed and "已撤回" in reason
-            else f"{reason}（消息撤回失败）"
-            if failed
-            else reason
-        )
-        await self._record_uid_violation(
-            uid,
-            group_openid,
-            member_openid,
-            record_reason,
-            content=text or ("[图片]" * max(1, len(images))),
-            message_id=message_id,
-            action_member_openid=member_openid,
-            request={
-                "username": username,
-                "union_openid": union_openid,
-            },
-            action="recall_failed" if failed else "recall",
-        )
-        if not failed:
-            self._moderation.remember(delivery_key, True)
+            except Exception as exc:
+                self.logger.warning("发送黑名单提示失败：%s", exc)
 
     async def _reply_to_keyword(
         self,
@@ -5953,10 +5983,11 @@ class QQGroupAdmin(Star):
             self._keyword_reply_ready_at[group_openid] = reservation
         try:
             client = self._client(event)
-            sent = await self._send_group_text(
+            sent = await self._send_group_notice(
                 client,
                 group_openid,
                 reply,
+                member_openid=self._context(event)[2] if "{at_user}" in reply else "",
                 message_id=message_id,
                 policy_auto_recall=False,
             )
@@ -6036,6 +6067,10 @@ class QQGroupAdmin(Star):
         )
         if matched_keyword(text, keywords):
             event.stop_event()
+            # A silent AI filter must not hide a blocked sender from group moderation.
+            if (self.management.records or policy.get("global_member_blacklist")
+                    or entry.get("member_blacklist")):
+                await self._audit_group_message_impl(event, blacklist_only=True)
 
     @filter.platform_adapter_type(QQ_PLATFORM_TYPES)
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=1000)
@@ -6053,17 +6088,19 @@ class QQGroupAdmin(Star):
         except Exception as exc:  # noqa: BLE001 - moderation must fail open
             self.logger.warning("群消息审核失败，本条已放行：%s", exc)
 
-    async def _audit_group_message_impl(self, event: AstrMessageEvent) -> None:
+    async def _audit_group_message_impl(
+        self, event: AstrMessageEvent, *, blacklist_only: bool = False
+    ) -> None:
         try:
             raw, group_openid, member_openid = self._context(event)
         except ValueError:
             return
-        message_id = str(getattr(event.message_obj, "message_id", "") or "")
+        raw_data = self._raw_data(event)
+        message_id = str(getattr(event.message_obj, "message_id", "") or raw_data.get("id") or "")
         if not message_id:
             return
-        raw_data = self._raw_data(event)
-        author = raw_data.get("author")
-        if isinstance(author, dict) and author.get("bot") is True:
+        author = self._author(event)
+        if author.get("bot") is True:
             return
         msg_seq = str(getattr(raw, "msg_seq", "") or raw_data.get("msg_seq") or "")
         delivery_key = (
@@ -6076,6 +6113,31 @@ class QQGroupAdmin(Star):
         if duplicate is not None:
             if hasattr(event, "stop_event"):
                 event.stop_event()
+            return
+        entry = self._group_config(group_openid)
+        bound = bool(entry and entry.get("platform_id") == event.get_platform_id())
+        if entry and entry.get("platform_id") and not bound:
+            return
+        role = self._message_role(event)
+        settings = self._moderation_settings(entry)
+        admin_exempt = settings["exempt_admins"] and role in GROUP_ADMIN_ROLES
+        if bound:
+            self.management.observe(group_openid, member_openid, author, spoken=True)
+        if bound and not admin_exempt:
+            global_match = bool(self.management.match(
+                group_openid, member_openid, str(author.get("union_openid") or "")
+            )) or self._member_list_matches(
+                event, group_openid, member_openid, settings["global_member_blacklist"]
+            )
+            if global_match or self._member_list_matches(
+                event, group_openid, member_openid, settings["member_blacklist"]
+            ):
+                await self._handle_member_blacklist(
+                    event, group_openid, member_openid, message_id, delivery_key,
+                    settings, global_match=global_match,
+                )
+                return
+        if blacklist_only:
             return
         # A normal member-add event is not exposed by the current QQ adapter.
         # Complete welcomes for approvals observed outside the plugin on the
@@ -6099,7 +6161,6 @@ class QQGroupAdmin(Star):
                     member_openid,
                     exc,
                 )
-        role = self._message_role(event)
         text = str(event.get_message_str() or "").strip()
         if not bool(getattr(event, "is_at_or_wake_command", False)):
             self._moderation.record_message(
@@ -6109,9 +6170,6 @@ class QQGroupAdmin(Star):
                 role,
             )
 
-        entry = self._group_config(group_openid)
-        policy = self._global_policy_for_group(group_openid)
-        settings = self._moderation_settings(entry)
         local_review_enabled = settings["enabled"]
         global_ai_enabled = bool(
             entry and entry.get("platform_id") and settings["ai_enabled"]
@@ -6136,32 +6194,6 @@ class QQGroupAdmin(Star):
         global_rate_enabled = bool(
             entry and entry.get("platform_id") and settings["rate_enabled"]
         )
-        admin_exempt = settings["exempt_admins"] and role in GROUP_ADMIN_ROLES
-        global_blacklist_match = self._member_list_matches(
-            event,
-            group_openid,
-            member_openid,
-            settings["global_member_blacklist"],
-        )
-        group_blacklist_match = self._member_list_matches(
-            event,
-            group_openid,
-            member_openid,
-            settings["member_blacklist"],
-        )
-        if not admin_exempt and (global_blacklist_match or group_blacklist_match):
-            self._moderation.break_repeat(group_openid)
-            self._moderation.break_rate(group_openid, member_openid)
-            await self._handle_member_blacklist(
-                event,
-                group_openid,
-                member_openid,
-                message_id,
-                delivery_key,
-                settings,
-                global_match=global_blacklist_match,
-            )
-            return
         member_whitelisted = (
             self._member_list_matches(
                 event,
@@ -6608,6 +6640,84 @@ class QQGroupAdmin(Star):
         self._context(event)
         yield event.plain_result(self.HELP)
 
+    @qq_admin_regex(
+        r"^/?(?:踢出|踢人|全局拉黑|全局解黑|本群拉黑|本群解黑|成员信息|全体提醒|黑名单设置|群成员|最近发言|群公告|全局黑名单|本群黑名单)(?=$|\s|@|<@)"
+    )
+    async def manage_command(self, event: AstrMessageEvent):
+        """成员操作和插件本地名单。写操作要求明确确认。"""
+        _, group, _ = self._context(event)
+        raw = event.get_message_str().strip().removeprefix("/")
+        match = re.fullmatch(r"([\u4e00-\u9fff]+)(.*)", raw, re.S)
+        if not match:
+            return
+        name, args = match[1], match[2].strip()
+        actions = {
+            "群成员": "members", "成员信息": "member", "群公告": "announcements",
+            "最近发言": "recent",
+            "全局黑名单": "global_list", "本群黑名单": "blacklist",
+            "踢出": "kick", "踢人": "kick", "本群拉黑": "blacklist_add",
+            "本群解黑": "blacklist_del", "全局拉黑": "global_add",
+            "全局解黑": "global_del", "全体提醒": "at_all", "黑名单设置": "settings",
+        }
+        action = actions.get(name)
+        if not action:
+            return
+        payload = {"action": action}
+        if action == "settings" and not args:
+            options = self.management.settings
+            yield event.plain_result(
+                f"全局拉黑踢出：{'开' if options['kick_enabled'] else '关'}，"
+                f"联动撤回：{'开' if options['recall_enabled'] else '关'}，"
+                f"每人最多 {options['recall_count']} 条。\n"
+                "用法：/黑名单设置 开 关 5 确认（踢出、撤回、每人条数，适用于全部已绑定群）"
+            )
+            return
+        if action in {"members", "recent", "announcements", "global_list", "blacklist"}:
+            payload["cursor"] = args
+        else:
+            if action != "member":
+                parts = args.rsplit(None, 1)
+                self._confirm(parts[-1] if parts else "")
+                args = parts[0] if len(parts) == 2 else ""
+                payload["confirmed"] = True
+            if action == "settings":
+                options = re.fullmatch(r"(开|关)\s+(开|关)\s+([0-9]{1,2})", args)
+                if not options:
+                    raise ValueError("用法：/黑名单设置 开 关 5 确认（踢出、撤回、每人条数）")
+                payload.update(kick_enabled=options[1] == "开", recall_enabled=options[2] == "开",
+                               recall_count=int(options[3]))
+            elif action == "at_all":
+                payload["content"] = args
+            else:
+                if not args or args.startswith(("@", "<@")):
+                    members = [self._target_member(event, "@")]
+                else:
+                    members = parse_openids(args, max_items=20)
+                payload["member_openids"] = members
+        data = await self.management.run(group, payload, event=event)
+        if "message" in data:
+            if action != "at_all":
+                yield event.plain_result(data["message"])
+            else:
+                event.stop_event()
+            return
+        rows = [data] if action == "member" else (
+            data.get("members") or data.get("users") or data.get("announces") or []
+        )
+        lines = [f"{name}（{len(rows)} 条）"]
+        for row in rows:
+            if action == "announcements":
+                label = "入群须知" if row.get("type") == "instruction" else "公告"
+                lines.append(f"{label} · {self._plain_text(row.get('content'), 240)}")
+            else:
+                role = {"member": "成员", "admin": "管理员", "owner": "群主"}.get(row.get("member_role"), "")
+                nick = row.get("member_nickname") or row.get("username")
+                lines.append(f"{self._plain_text(nick, 24)} {role} {row.get('member_openid', '')}")
+        if data.get("next_cursor"):
+            lines.append(f"下一页：/{name} {data['next_cursor']}")
+        for result in self._results(event, self._without_qq_mentions("\n".join(lines))):
+            yield result
+
     @qq_admin_command("群信息")
     async def group_info(self, event: AstrMessageEvent):
         """查询当前群基本信息。"""
@@ -6629,6 +6739,7 @@ class QQGroupAdmin(Star):
             "\n".join(
                 [
                     f"群名称：{self._value(data.get('group_name'))}",
+                    f"群主 OpenID：{self._value(data.get('owner_openid'))}",
                     f"群 OpenID：{group_openid}",
                     f"你的成员 OpenID：{member_openid}",
                     f"简介：{self._value(data.get('group_finger_memo'))}",
@@ -6685,7 +6796,7 @@ class QQGroupAdmin(Star):
             "confirmed": "确认违规",
             "false_positive": "误判",
         }
-        actions = {"record_only": "仅记录", "recall": "已撤回", "mute": "已禁言"}
+        actions = {"record_only": "仅记录", "recall": "已撤回", "mute": "已禁言", "kick": "已踢出"}
         for index, record in enumerate(records[:limit], 1):
             try:
                 timestamp = int(record.get("created_at") or 0)
@@ -6736,7 +6847,9 @@ class QQGroupAdmin(Star):
     async def sync_command_panel(self, event: AstrMessageEvent):
         """创建或更新由本插件管理的 QQ 原生群指令面板。"""
         self._context(event)
-        api = self._api(event)
+        yield event.plain_result(await self._sync_command_panel(self._api(event)))
+
+    async def _sync_command_panel(self, api: QQGroupAPI) -> str:
         async with self._command_panel_lock:
             records = []
             cursor = ""
@@ -6791,9 +6904,7 @@ class QQGroupAdmin(Star):
             else:
                 await api.create_group_panel(COMMAND_PANEL)
                 action = "创建"
-        yield event.plain_result(
-            f"已{action} QQ 原生群指令面板，共 {len(COMMAND_PANEL['items'])} 条命令。"
-        )
+        return f"已{action} QQ 原生群指令面板，共 {len(COMMAND_PANEL['items'])} 条命令。"
 
     @qq_group_command("审核设置")
     async def review_settings(self, event: AstrMessageEvent):
@@ -7319,6 +7430,13 @@ class QQGroupAdmin(Star):
             "only_mention": "仅提及消息",
             "mention_and_context": "提及消息及上下文",
         }
+        permissions = {
+            item["permission"]: item.get("group_authorized")
+            for item in data.get("admin_permissions") or []
+            if isinstance(item, dict) and "permission" in item
+        }
+        labels = {"remove_member": "移除成员", "recall_others_message": "撤回他人消息", "at_all_members": "@全体成员"}
+        grants = {True: "已授权", False: "未授权"}
         yield event.plain_result(
             "\n".join(
                 [
@@ -7327,6 +7445,8 @@ class QQGroupAdmin(Star):
                     f"群角色：{roles.get(data.get('member_role'), self._value(data.get('member_role')))}",
                     f"接收消息：{settings.get(data.get('recv_msg_setting'), self._value(data.get('recv_msg_setting')))}",
                     f"允许主动消息：{'是' if data.get('allow_proactive_msg') else '否'}",
+                    *(f"{label}：{grants.get(permissions.get(key), '未返回')}"
+                      for key, label in labels.items()),
                 ]
             )
         )
@@ -7467,22 +7587,27 @@ class QQGroupAdmin(Star):
     ) -> tuple[str, str]:
         _, group_openid, _ = self._context(event)
         member = self._target_member(event, member_openid)
-        api = self._api(event)
-        state = await api.get_mute_state(group_openid)
-        op = (
-            "update"
-            if any(
-                str(item.get("member_openid") or "") == member
-                for item in state.get("members") or []
-            )
-            else "add"
-        )
-        expire_at = future_rfc3339(parse_duration(duration))
-        await api.set_member_mutes(
-            group_openid,
-            [{"op": op, "member_openid": member, "mute_expire_at": expire_at}],
-        )
+        if not duration:
+            raise ValueError("请指定禁言时长")
+        expire_at = await self._mute_members(self._api(event), group_openid, [member], duration)
         return member, expire_at
+
+    @staticmethod
+    async def _mute_members(
+        api: QQGroupAPI, group: str, members: list[str], duration: str
+    ) -> str:
+        state = await api.get_mute_state(group) if duration else {}
+        muted = {item.get("member_openid") for item in state.get("members") or []}
+        expire_at = future_rfc3339(parse_duration(duration)) if duration else ""
+        await api.set_member_mutes(group, [
+            {
+                "op": ("update" if member in muted else "add") if duration else "del",
+                "member_openid": member,
+                "mute_expire_at": expire_at,
+            }
+            for member in members
+        ])
+        return expire_at
 
     async def _send_mute_success(
         self,
@@ -7681,6 +7806,22 @@ class QQGroupAdmin(Star):
         """报告 QQ 官方群接口的全员解禁写入能力。"""
         yield event.plain_result(await self._whole_mute_capability(event))
 
+    @staticmethod
+    async def _find_strategy(api: QQGroupAPI, group_openid: str) -> dict | None:
+        strategies = []
+        cursor = ""
+        seen = set()
+        while cursor not in seen and len(seen) < 100:
+            seen.add(cursor)
+            page = await api.list_strategies(limit=50, cursor=cursor)
+            if not isinstance(page, dict) or not isinstance(page.get("strategies"), list):
+                raise RuntimeError("QQ 未返回有效的自动审核策略列表")
+            strategies.extend(page["strategies"])
+            cursor = page.get("next_cursor")
+            if not cursor:
+                return select_group_strategy(strategies, group_openid)
+        raise RuntimeError("自动审核策略分页异常，已停止同步")
+
     async def _auto_strategy(
         self,
         event: AstrMessageEvent,
@@ -7689,11 +7830,7 @@ class QQGroupAdmin(Star):
     ) -> tuple[QQGroupAPI, str, dict[str, Any] | None]:
         _, group_openid, _ = self._context(event)
         api = self._api(event)
-        data = await api.list_strategies(limit=100)
-        strategy = select_group_strategy(
-            data.get("strategies") or [],
-            group_openid,
-        )
+        strategy = await self._find_strategy(api, group_openid)
         if required and strategy is None:
             raise ValueError("当前群尚未开启自动审核，请先使用 /自动审核开启")
         return api, group_openid, strategy
@@ -7739,8 +7876,7 @@ class QQGroupAdmin(Star):
                     f"QQ 返回机器人在当前群的角色为 {role}，"
                     "启用自动审核需要 admin 或 owner"
                 )
-        data = await api.list_strategies(limit=100)
-        strategy = select_group_strategy(data.get("strategies") or [], group_openid)
+        strategy = await self._find_strategy(api, group_openid)
         strategy_id = self._strategy_id(strategy) if strategy else ""
         managed_id = str(entry.get("managed_strategy_id") or "")
         if strategy is not None and managed_id != strategy_id:

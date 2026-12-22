@@ -20,6 +20,7 @@
 
       <nav class="view-tabs" role="tablist" aria-label="管理视图">
         <button class="view-tab active" id="groups-tab" type="button" role="tab" aria-selected="true" aria-controls="groups-view">群管理</button>
+        <button class="view-tab" id="manage-tab" type="button" role="tab" aria-selected="false" aria-controls="manage-view">群管操作</button>
         <button class="view-tab" id="global-keywords-tab" type="button" role="tab" aria-selected="false" aria-controls="global-keywords-view">全局规则</button>
         <button class="view-tab" id="runtime-tab" type="button" role="tab" aria-selected="false" aria-controls="runtime-view">群策略设置</button>
         <button class="view-tab" id="identities-tab" type="button" role="tab" aria-selected="false" aria-controls="identities-view">身份验证</button>
@@ -74,6 +75,81 @@
       </section>
 
       </div>
+
+      <section id="manage-view" class="group-list identity-list" role="tabpanel" aria-labelledby="manage-tab" hidden>
+        <fieldset id="manage-panel" class="batch-overwrite">
+          <div class="list-header">
+            <div class="manage-tools">
+              <h2>群管操作</h2>
+              <button class="text-button primary" type="button" id="manage-global">全局黑名单与联动设置</button>
+            </div>
+            <div class="manage-tools">
+              <select id="manage-group" aria-label="选择已绑定群"></select>
+              <select id="manage-source" aria-label="选择管理内容">
+                <option value="recent">近 2 分钟发言成员</option>
+                <option value="members">群成员</option>
+                <option value="global_list">全局黑名单与联动设置</option>
+                <option value="blacklist">本群黑名单</option>
+                <option value="joins">入群申请</option>
+                <option value="mute_state">禁言状态</option>
+                <option value="announcements">公告与入群须知</option>
+                <option value="info">群信息</option>
+                <option value="state">机器人权限</option>
+                <option value="at_all">@全体成员</option>
+                <option value="send_file">发送群文件</option>
+                <option value="sync_panel">同步指令面板</option>
+              </select>
+              <button class="button secondary" type="button" id="manage-reload">刷新</button>
+            </div>
+          </div>
+          <p id="manage-alert" role="status" aria-live="polite" hidden></p>
+          <form id="manage-settings" class="manage-block" hidden>
+            <div class="manage-tools">
+              <label class="checkbox"><input id="manage-kick" type="checkbox">全局拉黑后自动踢出</label>
+              <label class="checkbox"><input id="manage-recall" type="checkbox">命中全局黑名单或踢出时撤回发言</label>
+              <label>每人最多 <input id="manage-limit" type="number" min="1" max="20" required> 条</label>
+              <button class="button" type="submit">保存联动设置</button>
+            </div>
+            <p>黑名单由插件保存，不修改 QQ 黑名单。开启踢出后，拉黑时从当前群移除，在其他已绑定群识别到同一人发言时再移除。群策略中的名单只在策略覆盖群内联动。本群名单仅撤回当前发言。批量踢出最多撤回 50 条。</p>
+          </form>
+          <form id="manage-send-file" class="manage-block" hidden>
+            <label>公开文件链接<input type="url" id="manage-url" placeholder="https://" maxlength="2048" required></label>
+            <label>文件名（选填）<input type="text" id="manage-file-name" maxlength="255" placeholder="保留扩展名，如 活动安排.pdf"></label>
+            <p>QQ 将从这个公开链接获取文件并发送到所选群。请勿使用含个人凭据的链接。</p>
+            <button class="button" type="submit">发送群文件</button>
+          </form>
+          <form id="manage-sync-panel" class="manage-block" hidden>
+            <p>在所选机器人的所有群创建或更新本插件的指令面板。其他面板保持不变。</p>
+            <button class="button" type="submit">同步指令面板</button>
+          </form>
+          <form id="manage-at-all" class="manage-block" hidden>
+            <label>本群全体提醒<textarea id="manage-content" maxlength="800" rows="4" required placeholder="仅支持纯文本，最多 800 字"></textarea></label>
+            <p>机器人需要群主授权，每群每天限一次。请核对群名称和内容。</p>
+            <button class="button" type="submit">发送全体提醒</button>
+          </form>
+          <form id="manage-actions" class="manage-block" hidden>
+            <div class="manage-tools">
+              <input id="manage-targets" aria-label="成员 OpenID" placeholder="勾选成员或输入 OpenID" title="多个成员 OpenID 可用逗号或空格分隔" autocomplete="off">
+              <button id="manage-clear" type="button" class="text-button">清空</button>
+              <select id="manage-action" aria-label="成员操作"></select>
+              <label id="manage-mute-field" hidden>禁言 <input id="manage-seconds" type="number" min="1" max="2592000" value="600" required> 秒</label>
+              <label id="manage-count-field" hidden>最近 <input id="manage-count" type="number" min="1" max="20" value="5" required> 条</label>
+              <button class="button" type="submit" id="manage-submit">执行</button>
+            </div>
+            <p id="manage-hint"></p>
+          </form>
+          <div id="manage-filter" class="batch-toolbar" hidden>
+            <span id="manage-selected" aria-live="polite"></span>
+            <input id="manage-search" type="search" class="search" placeholder="筛选本页昵称或 OpenID" aria-label="筛选本页昵称或 OpenID">
+          </div>
+          <div id="manage-results"></div>
+          <div class="pager" id="manage-pager" hidden>
+            <button type="button" id="manage-prev" class="button secondary small-button">上一页</button>
+            <span id="manage-page"></span>
+            <button type="button" id="manage-next" class="button secondary small-button">下一页</button>
+          </div>
+        </fieldset>
+      </section>
 
       <div id="identities-view" role="tabpanel" aria-labelledby="identities-tab" hidden>
       <section class="group-list identity-list" aria-labelledby="identity-heading">
@@ -222,9 +298,9 @@
             <label class="checkbox runtime-toggle"><input id="runtime-message-reject-at" type="checkbox"><span>全局文字关键词撤回时艾特成员</span></label>
             <label><span>关键词回复单群冷却（秒）</span><input id="runtime-policy-keyword-cooldown" type="number" min="0" max="3600" required><small>同一群在冷却期内不重复触发；0 表示关闭。</small></label>
             <label><span>关键词回复自动撤回（秒）</span><input id="runtime-policy-keyword-recall" type="number" min="0" max="120" required><small>0 表示不撤回。</small></label>
-            <div class="section-title wide">全局成员名单</div>
-            <label class="wide"><span>全局消息审核黑名单</span><textarea id="runtime-member-blacklist" rows="4" placeholder="成员 OpenID、Union OpenID 或已绑定的 B站 UID，每行一个"></textarea><small>黑名单优先于白名单；命中后所有群立即撤回消息。管理员豁免仍有效。</small></label>
-            <label class="wide"><span>全局消息审核白名单</span><textarea id="runtime-member-whitelist" rows="4" placeholder="成员 OpenID、Union OpenID 或已绑定的 B站 UID，每行一个"></textarea><small>命中后跳过消息审核，但仍可触发关键词回复。</small></label>
+            <div class="section-title wide">当前策略的成员名单</div>
+            <label class="wide"><span>策略黑名单</span><textarea id="runtime-member-blacklist" rows="4" placeholder="成员 OpenID、Union OpenID 或已绑定的 B站 UID，每行一个"></textarea><small>仅适用于当前策略覆盖群，黑名单优先于白名单。要管理所有已绑定群共用的名单及踢出、撤回开关，请打开「群管操作 → 全局黑名单与联动设置」。</small></label>
+            <label class="wide"><span>策略白名单</span><textarea id="runtime-member-whitelist" rows="4" placeholder="成员 OpenID、Union OpenID 或已绑定的 B站 UID，每行一个"></textarea><small>命中后跳过消息审核，但仍可触发关键词回复。</small></label>
             <label class="wide"><span>全局黑名单撤回回复</span><textarea id="runtime-blacklist-reply" maxlength="1000" rows="2"></textarea></label>
             <label class="checkbox runtime-toggle"><input id="runtime-blacklist-at" type="checkbox"><span>全局黑名单撤回时艾特成员</span></label>
             <label class="wide"><span>禁言成功回复</span><textarea id="runtime-mute-message" maxlength="1000" rows="3"></textarea></label>
@@ -526,6 +602,14 @@
           <button class="button" id="batch-save-button" type="submit">保存到所选群</button>
         </footer>
       </form>
+    </dialog>
+
+    <dialog id="member-dialog" aria-labelledby="member-title">
+      <header class="dialog-header">
+        <h2 id="member-title">群成员详情</h2>
+        <form method="dialog"><button class="close-button" aria-label="关闭">×</button></form>
+      </header>
+      <div id="member-fields"></div>
     </dialog>
 
     <dialog id="confirm-dialog" class="confirm-dialog">

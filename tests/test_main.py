@@ -930,6 +930,22 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(second)
         self.assertEqual(calls, 1)
 
+    async def test_keyword_mention_keeps_separate_recall(self):
+        plugin, client = self.plugin()
+        plugin.config.update(keyword_reply_recall_seconds=20, bot_message_recall_seconds=65)
+        entry = plugin.config["auto_review_groups"][0]
+        entry["keyword_replies"] = [{"keyword": "帮助", "reply": "请看公告 {at_user}"}]
+        with patch.object(plugin, "_schedule_recall") as schedule:
+            await plugin._reply_to_keyword(
+                FakeEvent(client), "group-1", "message-1", "帮助", entry
+            )
+        message = client.api.messages[-1]
+        self.assertEqual(message["msg_type"], 2)
+        self.assertEqual(
+            message["markdown"]["content"], '请看公告 <qqbot-at-user id="admin-1" />'
+        )
+        schedule.assert_called_once_with(client, "group-1", "sent-1", 20, "keyword-reply")
+
     async def test_unbound_group_does_not_use_global_keyword_reply(self):
         plugin, client = self.plugin()
         entry = plugin.config["auto_review_groups"][0]
@@ -1443,14 +1459,16 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         sleep.assert_awaited_once_with(115)
         recall.assert_awaited_once()
 
-    def test_group_mention_uses_qq_markdown_compatibility_tag(self):
+    def test_group_mention_uses_qq_markdown_member_tag(self):
         plugin, _client = self.plugin()
 
         self.assertEqual(
             plugin._mention("member-1"),
-            "<@member-1>",
+            '<qqbot-at-user id="member-1" />',
         )
         self.assertEqual(plugin._mention("member>1"), "")
+        self.assertEqual(plugin._mention("all"), "")
+        self.assertEqual(plugin._mention('1" /><qqbot-at-everyone />'), "")
 
     async def test_group_notice_uses_markdown_for_mention(self):
         plugin, client = self.plugin()
@@ -1466,7 +1484,7 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(message["msg_type"], 2)
         self.assertEqual(
             message["markdown"]["content"],
-            "已处理 <@member-1>",
+            '已处理 <qqbot-at-user id="member-1" />',
         )
         self.assertNotIn("content", message)
 
@@ -1515,9 +1533,51 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             [component.text for component in captured[0].chain],
-            ["<@member-1>", " 在的"],
+            ['<qqbot-at-user id="member-1" />', " 在的"],
         )
         self.assertTrue(event.send_buffer.use_markdown_)
+
+    async def test_core_markdown_fallback_strips_mention_from_plain_text_only(self):
+        plugin, client = self.plugin()
+        event = FakeEvent(client)
+        event._post_send_one = AsyncMock()
+        event._send_with_markdown_fallback = AsyncMock()
+        original = event._send_with_markdown_fallback
+        await plugin.track_core_group_reply_recall(event)
+        text = '<qqbot-at-user id="member-1" /> 你好'
+        payload = {"markdown": {"content": text}, "msg_type": 2}
+        await event._send_with_markdown_fallback(
+            send_func=None, payload=payload, plain_text=text, stream=None
+        )
+        self.assertEqual(payload["markdown"]["content"], text)
+        self.assertEqual(original.await_args.kwargs["plain_text"], "你好")
+
+    async def test_personal_notice_does_not_accept_mention_markup_from_username(self):
+        plugin, client = self.plugin()
+        await plugin._send_group_notice(
+            client, "group-1", '欢迎 <qqbot-at-everyone /> <@all> @everyone',
+            member_openid="member-1",
+        )
+        text = client.api.messages[-1]["markdown"]["content"]
+        self.assertEqual(text, '<qqbot-at-user id="member-1" /> 欢迎')
+
+    def test_tool_mention_filters_all_but_leaves_media_to_adapter(self):
+        plugin, _client = self.plugin()
+        message = SimpleNamespace(
+            chain=[TestAt("all"), TestPlain("<qqbot-at-"), TestPlain("everyone />在的")]
+        )
+        self.assertEqual([part.text for part in plugin._qq_mention_chain(message)], ["在的"])
+        message.chain = [TestAt("member-1"), object()]
+        self.assertIsNone(plugin._qq_mention_chain(message))
+
+    async def test_mention_timeout_does_not_duplicate_reply(self):
+        plugin, client = self.plugin()
+        client.api.post_group_message = AsyncMock(side_effect=TimeoutError)
+        with self.assertRaises(TimeoutError):
+            await plugin._send_group_notice(
+                client, "group-1", "已处理", member_openid="member-1"
+            )
+        client.api.post_group_message.assert_awaited_once()
 
     async def test_session_sender_converts_tool_at_and_schedules_recall(self):
         plugin, client = self.plugin()
@@ -1567,7 +1627,9 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         payload = client.api.messages[-1]
         self.assertEqual(payload["group_openid"], "group-1")
         self.assertEqual(payload["msg_type"], 2)
-        self.assertEqual(payload["markdown"], {"content": "<@member-1> 在的"})
+        self.assertEqual(
+            payload["markdown"], {"content": '<qqbot-at-user id="member-1" /> 在的'}
+        )
         self.assertEqual(payload["msg_id"], "incoming-1")
         self.assertIsInstance(payload["msg_seq"], int)
         schedule_recall.assert_called_once_with(
@@ -1575,6 +1637,40 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         )
         await plugin.terminate()
         self.assertIs(platform.send_by_session, original_sender)
+
+    async def test_isolated_tool_session_fallback_has_no_mention_markup(self):
+        plugin, client = self.plugin()
+        client.api.post_group_message = AsyncMock(
+            side_effect=[RuntimeError("不允许发送原生 markdown"), {"id": "sent-1"}]
+        )
+
+        class Platform:
+            def __init__(self):
+                self._session_scene = {"group-1": "group"}
+                self._session_last_message_id = {"group-1": "incoming-1"}
+                self.send_by_session = AsyncMock()
+
+            def get_client(self):
+                return client
+
+            def meta(self):
+                return SimpleNamespace(name="qq_official_webhook")
+
+        platform = Platform()
+        original = platform.send_by_session
+        session = SimpleNamespace(message_type="GroupMessage", session_id="user_group-1")
+        message = SimpleNamespace(chain=[TestAt("member-1"), TestPlain(" 在的")])
+        plugin._patch_qq_platform_sender(platform)
+        await platform.send_by_session(session, message)
+        calls = client.api.post_group_message.await_args_list
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0].kwargs["group_openid"], "group-1")
+        self.assertEqual(calls[0].kwargs["msg_type"], 2)
+        self.assertEqual(calls[1].kwargs["msg_type"], 0)
+        self.assertEqual(calls[1].kwargs["content"], "在的")
+        self.assertEqual(session.session_id, "user_group-1")
+        original.assert_not_awaited()
+        await plugin.terminate()
 
     async def test_session_sender_schedules_recall_from_cached_message_id(self):
         plugin, client = self.plugin()
@@ -2480,7 +2576,7 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
             client.api.messages[-1]["markdown"]["content"],
         )
         self.assertIn(
-            "<@member-2>",
+            '<qqbot-at-user id="member-2" />',
             client.api.messages[-1]["markdown"]["content"],
         )
         api.recall_group_message.assert_awaited_once_with("group-1", "message-2")
@@ -2993,7 +3089,7 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.api.messages[-1]["msg_type"], 2)
         self.assertEqual(
             client.api.messages[-1]["markdown"]["content"],
-            "<@admin-1> 这条消息已撤回。",
+            '<qqbot-at-user id="admin-1" /> 这条消息已撤回。',
         )
 
     async def test_empty_recall_reply_can_disable_notice_when_mention_is_off(self):
@@ -3023,7 +3119,7 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.api.messages[-1]["msg_type"], 2)
         self.assertEqual(
             client.api.messages[-1]["markdown"]["content"],
-            "<@admin-1>",
+            '<qqbot-at-user id="admin-1" />',
         )
 
     async def test_global_image_keyword_has_separate_reply_and_mention_setting(self):
@@ -4136,12 +4232,18 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(client.api.messages[-1]["msg_type"], 2)
         self.assertEqual(
             client.api.messages[-1]["markdown"]["content"],
-            "已禁言 45 秒：<@member-1>",
+            '已禁言 45 秒：<qqbot-at-user id="member-1" />',
         )
-        self.assertIn(
-            "<@member-1>",
-            client.api.messages[-1]["markdown"]["content"],
-        )
+
+    def test_target_member_uses_raw_mentions_and_rejects_all(self):
+        plugin, client = self.plugin()
+        event = FakeEvent(client)
+        raw = event.message_obj.raw_message
+        raw.raw_data = {"mentions": [{"member_openid": "member-1", "scope": "single"}]}
+        self.assertEqual(plugin._target_member(event, "<@member-1>"), "member-1")
+        raw.raw_data["mentions"] = [{"member_openid": "all", "scope": "all"}]
+        with self.assertRaises(ValueError):
+            plugin._target_member(event, "<@all>")
 
     async def test_standard_mute_stops_after_direct_mention_reply(self):
         plugin, client = self.plugin()
@@ -4161,7 +4263,7 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(event.stopped)
         self.assertTrue(
             client.api.messages[-1]["markdown"]["content"].startswith(
-                "<@member-1> 已设置禁言，至 "
+                '<qqbot-at-user id="member-1" /> 已设置禁言，至 '
             )
         )
 
@@ -4182,10 +4284,10 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(calls[0].kwargs["msg_type"], 2)
         self.assertEqual(
             calls[0].kwargs["markdown"]["content"],
-            "<@member-1> 图片文字命中禁止关键词，已撤回。",
+            '<qqbot-at-user id="member-1" /> 图片文字命中禁止关键词，已撤回。',
         )
         self.assertEqual(calls[1].kwargs["msg_type"], 0)
-        self.assertNotIn("<@", calls[1].kwargs["content"])
+        self.assertNotIn("<qqbot-at", calls[1].kwargs["content"])
         self.assertEqual(calls[1].kwargs["content"], "图片文字命中禁止关键词，已撤回。")
 
     async def test_mute_template_keeps_at_tag_when_text_is_long(self):
@@ -4203,16 +4305,16 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(result)
         content = client.api.messages[-1]["markdown"]["content"]
         self.assertLessEqual(len(content), 1000)
-        self.assertTrue(content.endswith("<@member-1>"))
+        self.assertTrue(content.endswith('<qqbot-at-user id="member-1" />'))
 
         plugin.config["mute_success_message"] = "{at_user}" * 40
         await plugin._send_mute_success(event, "member-1", "45", "ignored")
         content = client.api.messages[-1]["markdown"]["content"]
         self.assertLessEqual(len(content), 1000)
-        mention = "<@member-1>"
+        mention = '<qqbot-at-user id="member-1" />'
         self.assertTrue(content.startswith(mention))
         self.assertTrue(content.endswith(">"))
-        self.assertNotRegex(content, r"<@!?[^>]*$")
+        self.assertNotRegex(content, r"<qqbot-at-user[^>]*$")
 
     async def test_web_batch_save_and_sync(self):
         plugin, _client = self.plugin()
@@ -6526,7 +6628,7 @@ class PluginFlowTest(unittest.IsolatedAsyncioTestCase):
         content = message["markdown"]["content"]
         self.assertIn("欢迎 新人 加入 测试群", content)
         self.assertIn("UID=188144093", content)
-        self.assertIn("<@member-1>", content)
+        self.assertIn('<qqbot-at-user id="member-1" />', content)
 
     def test_single_welcome_template_mapping_is_preserved(self):
         plugin, _client = self.plugin()

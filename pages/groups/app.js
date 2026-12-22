@@ -203,6 +203,9 @@
       sync.appendChild(makeBadge(stateLabel(group), group.synchronized ? "green" : "amber"));
       var actions = document.createElement("td");
       actions.className = "row-actions";
+      if (group.bound) actions.appendChild(actionButton("群管", "primary", function () {
+        openManagement(group.group_openid);
+      }));
       actions.append(
         actionButton("编辑", "", function () { openEditor(group); }),
         actionButton("应用", "primary", function () { syncGroup(group); }),
@@ -270,6 +273,7 @@
 
   function violationActionLabel(action) {
     if (action === "record_only") return "仅记录，未撤回";
+    if (action === "kick") return "已踢出";
     if (action === "recall_failed") return "撤回失败";
     return action === "recall" ? "已撤回" : identityText(action);
   }
@@ -508,6 +512,11 @@
       }
       var actions = document.createElement("div");
       actions.className = "row-actions identity-card-actions";
+      if (record.member_openid && groups.some(function (g) { return g.bound && g.group_openid === record.group_openid; })) {
+        actions.appendChild(actionButton("管理成员", "primary", function () {
+          openManagement(record.group_openid, record.member_openid);
+        }));
+      }
       if (record.review_status !== "confirmed") {
         actions.appendChild(actionButton("确认违规", "danger", function (event) {
           event.preventDefault();
@@ -557,7 +566,7 @@
 
   function setView(name) {
     var enteringIdentities = name === "identities" && element("identities-view").hidden;
-    ["groups", "global-keywords", "runtime", "identities"].forEach(function (view) {
+    viewNames.forEach(function (view) {
       var active = view === name;
       if (!active && view === "global-keywords") closeKeywordRules(element(view + "-view"));
       element(view + "-view").hidden = !active;
@@ -566,6 +575,7 @@
       element(view + "-tab").tabIndex = active ? 0 : -1;
     });
     if (enteringIdentities) loadIdentities();
+    if (name === "manage" && !element("manage-group").options.length && hasLoaded) fillManagement();
   }
 
   function constrainKeywordLogic(mode, logic) {
@@ -1572,6 +1582,8 @@
           if (!groups.some(function (group) { return group.group_openid === id; })) selected.delete(id);
         });
         render();
+        if (!element("manage-view").hidden) fillManagement();
+        else if (!element("manage-panel").disabled) element("manage-group").replaceChildren();
         if (!element("identities-view").hidden) loadIdentities(refreshIdentities);
         renderGlobalKeywordReplies(globalKeywordConfig.rules);
         renderWelcomeRules(welcomeConfig.rules);
@@ -1844,6 +1856,390 @@
     dialog.showModal();
   }
 
+  var managePanel = element("manage-panel");
+  var manageGroup = element("manage-group");
+  var manageSource = element("manage-source");
+  var manageAction = element("manage-action");
+  var manageTargets = element("manage-targets");
+  var manageResults = element("manage-results");
+  var manageCursors = [""];
+  var managePage = 0;
+  var manageLabels = {
+    member: "查询成员详情", kick: "踢出群聊", mute: "禁言", unmute: "解除禁言",
+    blacklist_add: "加入本群黑名单", blacklist_del: "移出本群黑名单",
+    global_add: "全局拉黑", global_del: "解除全局拉黑",
+    recall: "撤回发言", at_all: "发送全体提醒", settings: "保存联动设置",
+    send_file: "发送群文件", sync_panel: "同步指令面板",
+    approve: "同意入群", decline: "拒绝入群"
+  };
+
+  function manageAlert(message, danger) {
+    var alert = element("manage-alert");
+    alert.hidden = !message;
+    alert.classList.toggle("config-warning", Boolean(danger));
+    alert.textContent = message;
+  }
+
+  function fillManagement(groupId, target) {
+    if (managePanel.disabled) return;
+    var previous = groupId || manageGroup.value;
+    manageGroup.replaceChildren();
+    var bound = groups.filter(function (group) { return group.bound; });
+    var names = new Set();
+    var duplicateNames = new Set();
+    bound.forEach(function (group) {
+      if (names.has(group.group_name)) duplicateNames.add(group.group_name);
+      names.add(group.group_name);
+    });
+    bound.forEach(function (group) {
+      var name = group.group_name || group.group_openid;
+      if (duplicateNames.has(name)) name += " · " + group.group_openid;
+      manageGroup.add(new Option(name, group.group_openid));
+    });
+    if (previous) manageGroup.value = previous;
+    if (!manageGroup.value && !groupId) manageGroup.selectedIndex = 0;
+    if (groupId) manageSource.value = "recent";
+    loadManagement(0, target);
+  }
+
+  function openManagement(groupId, target) {
+    if (managePanel.disabled) return toast("正在处理群管操作，请稍候");
+    if (!groups.some(function (g) { return g.bound && g.group_openid === groupId; })) {
+      return toast("此群已解绑，请重新绑定后再操作", true);
+    }
+    fillManagement(groupId, target);
+    setView("manage");
+    element("manage-tab").focus();
+  }
+
+  function manageIds() {
+    return Array.from(new Set(manageTargets.value.split(/[\s,，;；]+/).filter(Boolean)));
+  }
+
+  function syncTargets() {
+    var ids = manageIds();
+    manageResults.querySelectorAll("input[type=checkbox]").forEach(function (box) {
+      box.disabled = manageSource.value === "global_list" && manageAction.value === "global_add";
+      box.checked = ids.includes(box.value);
+    });
+    element("manage-selected").textContent = "已选 " + ids.length + " / 20 人";
+    element("manage-clear").disabled = !ids.length;
+  }
+
+  function manageFields() {
+    var action = manageAction.value;
+    element("manage-mute-field").hidden = element("manage-seconds").disabled = action !== "mute";
+    element("manage-count-field").hidden = element("manage-count").disabled = action !== "recall";
+    element("manage-submit").textContent = action === "member" ? "查询" : "下一步";
+    element("manage-hint").textContent = {
+      member: "选择一人查询详情。QQ 未开放查询权限时，可从最近发言成员中选择目标，再切换操作。",
+      recall: "选择一人仅撤回其发言。清空目标可撤回本群最近发言，限机器人收到且仍可撤回的消息。",
+      kick: "仅从当前群移除，是否同时撤回发言取决于全局联动设置。",
+      mute: "禁言时长为 1 秒至 30 天。每次最多操作 20 人。",
+      blacklist_add: "插件在本群拦截该成员发言。其他群不受影响。",
+      global_add: "请使用当前群成员 OpenID。适用于所有已绑定群，可在「全局黑名单与联动设置」中配置踢出和撤回。",
+      global_del: "移除插件全局记录。保留本群及群策略中另行配置的黑名单。",
+      blacklist_del: "仅移除本群拦截记录，插件全局黑名单仍然生效。"
+    }[action] || "勾选成员或填写 OpenID，每次最多 20 人。";
+  }
+
+  function memberRole(member) {
+    return member.bot ? "机器人" : ({ owner: "群主", admin: "管理员", member: "成员" }[member.member_role] || "");
+  }
+
+  function manageDetails(action, data) {
+    var body = document.createElement("div");
+    body.className = "identity-card-body";
+    if (action === "info") {
+      recordField(body, "群名称", data.group_name);
+      recordField(body, "成员数", data.group_member_num);
+      recordField(body, "群分类", data.group_class_text);
+      recordField(body, "群标签", (data.group_tags || []).join("、"));
+      recordField(body, "群简介", data.group_finger_memo);
+      recordField(body, "群 OpenID", data.group_openid, true);
+      recordField(body, "跨应用群 OpenID", data.union_group_openid, true);
+      recordField(body, "群主 OpenID", data.owner_openid, true);
+      recordField(body, "群主联合 OpenID", data.owner_union_openid, true);
+    } else if (action === "state") {
+      recordField(body, "机器人角色", memberRole(data));
+      recordField(body, "机器人 OpenID", data.member_openid, true);
+      recordField(body, "允许主动推送", data.allow_proactive_msg == null ? "未知" : data.allow_proactive_msg ? "是" : "否");
+      recordField(body, "接收消息范围", {
+        all: "全部消息", only_mention: "仅 @ 机器人", mention_and_context: "@ 机器人及上下文"
+      }[data.recv_msg_setting] || data.recv_msg_setting);
+      var permissions = { remove_member: "移除成员", recall_others_message: "撤回他人消息", at_all_members: "@全体成员" };
+      Object.keys(permissions).forEach(function (key) {
+        var setting = (data.admin_permissions || []).find(function (item) { return item.permission === key; });
+        recordField(body, permissions[key], !setting ? "未返回" : setting.group_authorized ? "群主已授权" : "群主未授权");
+      });
+      recordField(body, "入群时间", timestamp(data.joined_at));
+    } else {
+      recordField(body, "成员昵称", data.username);
+      recordField(body, "身份", memberRole(data));
+      recordField(body, "成员 OpenID", data.member_openid, true);
+      recordField(body, "联合 OpenID", data.union_openid, true);
+      recordField(body, "入群时间", timestamp(data.joined_at));
+    }
+    return body;
+  }
+
+  function renderManagement(source, data) {
+    if (source === "member") {
+      element("member-fields").replaceChildren(manageDetails(source, data));
+      element("member-dialog").showModal();
+      return;
+    }
+    if (source === "info" || source === "state") {
+      manageResults.appendChild(manageDetails(source, data));
+      return;
+    }
+    if (source === "global_list") {
+      element("manage-kick").checked = data.kick_enabled === true;
+      element("manage-recall").checked = data.recall_enabled !== false;
+      element("manage-limit").value = data.recall_count || 5;
+      element("manage-settings").hidden = false;
+    }
+    if (source === "mute_state") {
+      var rule = data.global_rule || {};
+      var body = document.createElement("div");
+      body.className = "identity-card-body";
+      recordField(body, "全员禁言", { none: "未开启", always: "始终禁言", schedule: "定时禁言" }[rule.mode] || rule.mode);
+      (rule.schedule_rules || []).concat(rule.recurring_rules || []).forEach(function (item) {
+        recordField(body, item.enabled ? "启用" : "停用", item.weekdays
+          ? "周" + item.weekdays.join("、") + " " + item.start_time + " 至 " + item.end_time
+          : item.start_at + " 至 " + item.end_at);
+      });
+      manageResults.appendChild(body);
+    }
+    var rows = data.members || data.users || data.announces || data.requests || [];
+    if (!rows.length) {
+      var empty = document.createElement("p");
+      empty.className = "empty";
+      empty.textContent = "暂无记录";
+      manageResults.appendChild(empty);
+    }
+    var selectable = !element("manage-actions").hidden;
+    element("manage-filter").hidden = !selectable || !rows.length;
+    rows.forEach(function (member) {
+      var row = document.createElement("div");
+      row.className = "manage-row";
+      var id = member.member_openid;
+      var label = document.createElement(selectable ? "label" : "div");
+      if (selectable && id) {
+        var box = document.createElement("input");
+        box.type = "checkbox";
+        box.className = "selection-checkbox";
+        box.value = id;
+        box.addEventListener("change", function () {
+          var ids = manageIds().filter(function (value) { return value !== id; });
+          if (box.checked && ids.length >= 20) toast("单次最多选择 20 人", true);
+          else if (box.checked) ids.push(id);
+          manageTargets.value = ids.join(", ");
+          syncTargets();
+        });
+        label.appendChild(box);
+      }
+      var main = document.createElement("div");
+      var title = document.createElement("strong");
+      var detail = document.createElement("small");
+      if (source === "announcements") {
+        title.textContent = (member.type === "instruction" ? "入群须知" : member.pinned ? "置顶公告" : "公告") +
+          " · " + identityText(member.publisher_name) + " · " + timestamp(member.publish_time);
+        detail.textContent = identityText(member.content);
+        (member.images || []).forEach(function (image, index) {
+          if (typeof image !== "string" || !/^https:\/\//i.test(image)) return;
+          var link = document.createElement("a");
+          link.href = image;
+          link.target = "_blank";
+          link.rel = "noopener noreferrer";
+          link.textContent = "查看图片 " + (index + 1);
+          detail.append(" ", link);
+        });
+      } else {
+        title.textContent = [member.username || (source === "blacklist" ? "本群记录" : "未提供昵称"), memberRole(member), member.source_group,
+          member.banned_at && "拉黑于 " + timestamp(member.banned_at),
+          member.mute_expire_at && "禁言至 " + timestamp(member.mute_expire_at)].filter(Boolean).join(" · ");
+        detail.textContent = [id, member.union_openid && "联合 ID " + member.union_openid, member.answer].filter(Boolean).join(" · ");
+      }
+      main.append(title, detail);
+      label.appendChild(main);
+      row.appendChild(label);
+      var actions = document.createElement("div");
+      actions.className = "batch-actions";
+      var quick = {
+        recent: ["member", "global_add", "kick"], members: ["member", "global_add", "kick"],
+        global_list: ["global_del"], blacklist: ["blacklist_del"], mute_state: ["unmute"], joins: ["approve", "decline"]
+      }[source] || [];
+      if (id) quick.forEach(function (action) {
+        if (["global_add", "kick"].includes(action) && (member.bot || ["owner", "admin"].includes(member.member_role))) return;
+        actions.appendChild(actionButton(action === "member" ? "详情" : manageLabels[action],
+          ["kick", "decline", "global_add"].includes(action) ? "danger" : "primary", function () {
+            manageSubmit(action, { member_openids: [id], join_request_id: member.join_request_id }, member.username);
+          }));
+      });
+      if (actions.childElementCount) row.appendChild(actions);
+      manageResults.appendChild(row);
+    });
+    syncTargets();
+    manageCursors.length = managePage + 1;
+    if (data.next_cursor) manageCursors.push(data.next_cursor);
+    element("manage-pager").hidden = manageCursors.length < 2;
+    element("manage-prev").disabled = !managePage;
+    element("manage-next").disabled = !data.next_cursor;
+    element("manage-page").textContent = "第 " + (managePage + 1) + " 页";
+  }
+
+  async function manageRequest(payload, onSuccess, previousResult) {
+    if (managePanel.disabled || !manageGroup.value) return;
+    managePanel.disabled = true;
+    element("refresh-button").disabled = true;
+    manageAlert("正在处理…");
+    var response;
+    try {
+      response = await apiPost("manage", Object.assign({ group_openid: manageGroup.value }, payload));
+    } catch (error) {
+      var prefix = previousResult ? previousResult + "\n刷新列表失败，" : "";
+      return manageAlert(prefix + (error.message || "请求失败"), true);
+    } finally {
+      managePanel.disabled = false;
+      element("refresh-button").disabled = false;
+    }
+    manageAlert("");
+    onSuccess(response);
+  }
+
+  function loadManagement(page, target, message) {
+    if (managePanel.disabled) return;
+    var source = manageSource.value;
+    managePage = page;
+    manageTargets.value = target || "";
+    element("manage-search").value = "";
+    manageResults.replaceChildren();
+    ["manage-settings", "manage-actions", "manage-at-all", "manage-send-file", "manage-sync-panel", "manage-filter", "manage-pager"].forEach(function (id) {
+      element(id).hidden = true;
+    });
+    if (!manageGroup.value) return manageAlert("请先在目标群发送 /审核设置 并绑定群。");
+    if (["at_all", "send_file", "sync_panel"].includes(source)) {
+      var form = element("manage-" + source.replace("_", "-"));
+      form.reset();
+      form.hidden = false;
+      return manageAlert(message);
+    }
+    var options = {
+      global_list: ["global_del", "global_add"],
+      blacklist: ["blacklist_del", "blacklist_add"],
+      recent: ["member", "mute", "unmute", "recall", "blacklist_add", "global_add", "kick"],
+      members: ["member", "mute", "unmute", "recall", "blacklist_add", "global_add", "kick"],
+      mute_state: ["unmute", "mute", "member"]
+    }[source];
+    if (options) {
+      element("manage-actions").hidden = false;
+      manageAction.replaceChildren();
+      options.forEach(function (action) { manageAction.add(new Option(manageLabels[action], action)); });
+      manageFields();
+      syncTargets();
+    }
+    manageRequest({ action: source, cursor: manageCursors[page] }, function (data) {
+      renderManagement(source, data);
+      manageAlert(message);
+    }, message);
+  }
+
+  function manageSubmit(action, fields, username) {
+    var ids = fields.member_openids || [];
+    if (ids.length > 20) return toast("单次最多操作 20 人", true);
+    if (action === "member") {
+      if (ids.length !== 1) return toast("请选择一名成员", true);
+      return manageRequest({ action: action, member_openids: ids }, function (data) { renderManagement(action, data); });
+    }
+    if (!ids.length && !["recall", "settings", "at_all", "send_file", "sync_panel"].includes(action)) return toast("请先选择目标成员", true);
+    if (action === "recall" && ids.length > 1) return toast("撤回仅支持单人或本群", true);
+    var groupId = manageGroup.value;
+    var scope = "“" + manageGroup.selectedOptions[0].text + "”";
+    var description = {
+      settings: "应用到所有已绑定群。自动踢出" + (fields.kick_enabled ? "开启" : "关闭") +
+        "，撤回发言" + (fields.recall_enabled ? "开启，每人最多 " + fields.recall_count + " 条" : "关闭") + "。",
+      global_add: "适用于全部已绑定群。若已开启踢出，会先从" + scope + "移除，其他群在检测到该成员发言时移除。按设置撤回发言。",
+      global_del: "从所有已绑定群共用的全局黑名单中移除。不会更改本群名单或其他策略。",
+      kick: "从" + scope + "移除成员，按设置撤回发言。该操作无法撤销。",
+      mute: "在" + scope + "禁言 " + fields.seconds + " 秒。",
+      send_file: "将文件发送至" + scope + "。\n" + (fields.file_name || "") + "\n" + fields.url,
+      sync_panel: "更新" + scope + "所用机器人的指令面板，适用于该机器人的全部群。",
+      recall: "撤回" + scope + (ids.length ? "指定成员" : "全群成员") + "最近 " + fields.count + " 条消息。该操作无法撤销。",
+      at_all: "将使用" + scope + "今天的全体提醒额度。发送内容如下\n" + fields.content
+    }[action] || "仅对" + scope + "执行此操作。";
+    if (ids.length) description += "\n目标 " + ids.length + " 人\n" + (username ? username + " · " : "") + ids.join("\n");
+    confirmAction("确认" + manageLabels[action], description, function () {
+      if (groupId !== manageGroup.value) return toast("目标群已更改，请重新选择", true);
+      manageRequest(Object.assign({ action: action, confirmed: true }, fields), function (result) {
+        var message = result.message || "操作已完成";
+        if (typeof result.member_blacklist === "string") {
+          var group = groups.find(function (g) { return g.group_openid === groupId; });
+          if (group) group.member_blacklist = result.member_blacklist;
+        }
+        loadManagement(0, "", message);
+      });
+    });
+  }
+
+  manageGroup.addEventListener("change", function () { loadManagement(0); });
+  manageSource.addEventListener("change", function () { loadManagement(0); });
+  element("manage-global").addEventListener("click", function () {
+    manageSource.value = "global_list";
+    loadManagement(0);
+  });
+  element("manage-reload").addEventListener("click", function () { loadManagement(0); });
+  element("manage-prev").addEventListener("click", function () { loadManagement(managePage - 1); });
+  element("manage-next").addEventListener("click", function () { loadManagement(managePage + 1); });
+  manageAction.addEventListener("change", function () {
+    if (manageSource.value === "global_list") {
+      // Global entries may contain the source group's member ID.
+      if (manageResults.querySelector("input:checked")) manageTargets.value = "";
+      syncTargets();
+    }
+    manageFields();
+  });
+  manageTargets.addEventListener("input", syncTargets);
+  element("manage-clear").addEventListener("click", function () { manageTargets.value = ""; syncTargets(); });
+  element("manage-search").addEventListener("input", function (event) {
+    var query = event.target.value.trim().toLowerCase();
+    manageResults.querySelectorAll(".manage-row").forEach(function (row) {
+      row.hidden = !row.firstChild.textContent.toLowerCase().includes(query);
+    });
+  });
+  element("manage-actions").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var fields = { member_openids: manageIds() };
+    if (manageAction.value === "mute") fields.seconds = Number(element("manage-seconds").value);
+    if (manageAction.value === "recall") fields.count = Number(element("manage-count").value);
+    manageSubmit(manageAction.value, fields);
+  });
+  element("manage-send-file").addEventListener("submit", function (event) {
+    event.preventDefault();
+    manageSubmit("send_file", {
+      url: element("manage-url").value.trim(),
+      file_name: element("manage-file-name").value.trim()
+    });
+  });
+  element("manage-sync-panel").addEventListener("submit", function (event) {
+    event.preventDefault();
+    manageSubmit("sync_panel", {});
+  });
+  element("manage-at-all").addEventListener("submit", function (event) {
+    event.preventDefault();
+    var content = element("manage-content").value.trim();
+    if (!content) return toast("请填写提醒内容", true);
+    manageSubmit("at_all", { content: content });
+  });
+  element("manage-settings").addEventListener("submit", function (event) {
+    event.preventDefault();
+    manageSubmit("settings", {
+      kick_enabled: element("manage-kick").checked,
+      recall_enabled: element("manage-recall").checked,
+      recall_count: Number(element("manage-limit").value)
+    });
+  });
+
   function syncGroup(group) {
     confirmAction("应用群审核配置", "将当前配置应用到“" + group.group_name + "”？", function () {
       apiPost("sync", { group_openid: group.group_openid })
@@ -1893,7 +2289,7 @@
 
   element("refresh-button").addEventListener("click", load);
   element("violation-export-button").addEventListener("click", exportViolations);
-  var viewNames = ["groups", "global-keywords", "runtime", "identities"];
+  var viewNames = ["groups", "manage", "global-keywords", "runtime", "identities"];
   viewNames.forEach(function (name) {
     element(name + "-tab").addEventListener("click", function () { setView(name); });
   });

@@ -1452,6 +1452,11 @@ class GroupAdminWeb:
     async def page_list(self) -> Any:
         return self._response(await self._groups())
 
+    async def page_manage(self) -> Any:
+        payload = await self._payload()
+        group = self._validated_group(payload)
+        return self._response(await self.plugin.management.run(group, payload))
+
     async def page_global_keyword_replies(self) -> Any:
         groups = await self._groups()
         settings = await self.plugin.web_global_keyword_replies()
@@ -1746,6 +1751,8 @@ class GroupAdminWeb:
                         if action == "recall"
                         else "撤回失败"
                         if action == "recall_failed"
+                        else "已踢出"
+                        if action == "kick"
                         else action
                     ),
                     record.get("content")
@@ -1841,6 +1848,7 @@ class GroupAdminWeb:
         routes = (
             ("/overview", self.page_overview, ["GET"], "QQ群审核概览"),
             ("/list", self.page_list, ["GET"], "QQ群审核配置列表"),
+            ("/manage", self.page_manage, ["POST"], "查询与管理已绑定的 QQ 群"),
             (
                 "/global-keyword-replies",
                 self.page_global_keyword_replies,

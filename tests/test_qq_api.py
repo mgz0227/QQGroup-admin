@@ -60,7 +60,7 @@ class FakeClient:
 
 
 class QQGroupAPITest(unittest.IsolatedAsyncioTestCase):
-    async def test_all_twelve_management_routes(self):
+    async def test_management_routes(self):
         client = FakeClient(FakeResponse(200, {}))
         api = QQGroupAPI(client)
 
@@ -133,7 +133,7 @@ class QQGroupAPITest(unittest.IsolatedAsyncioTestCase):
 
         result = await QQGroupAPI(client).list_join_requests(
             "group/openid",
-            limit=100,
+            limit=50,
             cursor="next",
         )
 
@@ -144,7 +144,67 @@ class QQGroupAPITest(unittest.IsolatedAsyncioTestCase):
             url,
             "https://api.bot.qq.com/v2/groups/group%2Fopenid/join_request_list",
         )
-        self.assertEqual(kwargs["json"], {"limit": 100, "cursor": "next"})
+        self.assertEqual(kwargs["json"], {"limit": 50, "cursor": "next"})
+
+    async def test_group_members_and_announcements_use_query_pagination(self):
+        client = FakeClient(FakeResponse(200, {"next_cursor": "next"}))
+        api = QQGroupAPI(client)
+        page = await api.list_members("group/1", cursor="a+/=")
+        self.assertEqual(page["next_cursor"], "next")
+        await api.get_member("group/1", "member/2")
+        await api.list_announcements("group/1", cursor="a+/=", limit=50)
+
+        base = "https://api.bot.qq.com/v2/groups/group%2F1"
+        self.assertEqual(
+            [
+                (method, url, kwargs.get("json"))
+                for method, url, kwargs in client.http._session.calls
+            ],
+            [
+                ("GET", f"{base}/members?cursor=a%2B%2F%3D", None),
+                ("GET", f"{base}/members/member%2F2", None),
+                ("GET", f"{base}/announces?cursor=a%2B%2F%3D&limit=50", None),
+            ],
+        )
+        for method, args in (
+            (api.list_announcements, ("group",)),
+            (api.list_join_requests, ("group",)),
+            (api.list_strategies, ()),
+        ):
+            with self.assertRaises(ValueError):
+                await method(*args, limit=51)
+
+    async def test_remove_members_requires_explicit_success(self):
+        response = FakeResponse(200, {"remove_members_result": "success"})
+        client = FakeClient(response)
+        api = QQGroupAPI(client)
+        members = [f"member-{i}" for i in range(20)]
+        self.assertEqual(await api.remove_members("group/1", members), response.data)
+        method, url, kwargs = client.http._session.calls[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(
+            url, "https://api.bot.qq.com/v2/groups/group%2F1/batch_remove_members"
+        )
+        self.assertEqual(kwargs["json"], {"member_openids": members})
+        for invalid in ([], members + ["extra"], [" "], ["a,b"], ["a", None], "user"):
+            with self.assertRaises(ValueError):
+                await api.remove_members("group", invalid)
+        self.assertEqual(len(client.http._session.calls), 1)
+        for result in (None, {}, {"remove_members_result": "failed"}):
+            response.data = result
+            with self.assertRaises(QQAPIError):
+                await api.remove_members("group", ["one"])
+        for code, hint in ((40103011, "管理端"), (40103012, "群主")):
+            response.data = {"err_code": code}
+            with self.assertRaisesRegex(QQAPIError, hint):
+                await api.remove_members("group", ["one"])
+
+    async def test_mute_batch_limit(self):
+        api = QQGroupAPI(FakeClient(FakeResponse(200)))
+        members = [{"op": "del", "member_openid": f"user-{i}"} for i in range(21)]
+        await api.set_member_mutes("group", members[:20])
+        with self.assertRaises(ValueError):
+            await api.set_member_mutes("group", members)
 
     async def test_recall_group_message(self):
         client = FakeClient(FakeResponse(200))

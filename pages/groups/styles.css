@@ -88,7 +88,7 @@ table { width: 100%; min-width: 840px; border-collapse: collapse; }
 th, td { padding: 15px 20px; border-bottom: 1px solid #edf0f3; text-align: left; vertical-align: middle; }
 th { color: #5c6676; background: #fafbfc; font-size: 13px; font-weight: 600; }
 td { font-size: 14px; }
-.actions-column { width: 210px; }
+.actions-column { width: 250px; }
 .selection-column, .row-select { width: 52px; padding-right: 0; text-align: center; }
 .selection-checkbox { width: 18px; min-height: 18px; margin: 0; accent-color: #1769aa; }
 .group-identity strong, .group-identity code { display: block; }
@@ -190,8 +190,35 @@ dialog::backdrop { background: rgba(21, 29, 40, .48); }
 .checkbox span { margin: 0 !important; }
 .dialog-actions { justify-content: flex-end; padding: 16px 24px 22px; }
 .confirm-dialog { width: min(460px, calc(100% - 32px)); padding: 24px; }
-.confirm-dialog p { margin: 12px 0 24px; color: #596579; line-height: 1.6; }
+.confirm-dialog p { margin: 12px 0 24px; color: #596579; line-height: 1.6; overflow-wrap: anywhere; white-space: pre-wrap; }
 .confirm-dialog .dialog-actions { padding: 0; }
+
+#manage-panel { font-size: 14px; }
+#manage-panel .list-header { flex-wrap: wrap; }
+.manage-tools, .manage-row, .manage-row label { display: flex; align-items: center; gap: 10px; }
+.manage-tools { flex-wrap: wrap; }
+.manage-tools label, .manage-tools button { white-space: nowrap; }
+.manage-tools input[type=number] { width: 86px; }
+.manage-tools select { width: auto; max-width: 100%; }
+#manage-group { max-width: min(370px, 100%); }
+#manage-targets { flex: 1 1 310px; min-width: 0; }
+.manage-block, #manage-alert, .manage-row { padding: 16px 20px; border-bottom: 1px solid #e5e9ee; }
+.manage-block { line-height: 1.6; }
+.manage-block p, .manage-row small { color: #697386; font-size: 13px; }
+.manage-block p, .manage-block textarea, .manage-block > button { margin-top: 8px; }
+#manage-send-file label { display: block; margin-bottom: 10px; }
+#manage-send-file input { display: block; width: 100%; margin-top: 4px; }
+#manage-alert { overflow-wrap: anywhere; white-space: pre-wrap; }
+.manage-row { justify-content: space-between; min-width: 0; line-height: 1.5; }
+.manage-row label { cursor: pointer; }
+.manage-row > :first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.manage-row input, .manage-row .batch-actions { flex: none; }
+.manage-row small { display: block; margin-top: 3px; white-space: pre-wrap; }
+.manage-row:has(:checked) { background: rgba(23, 105, 170, .07); }
+#manage-pager { padding-top: 16px; }
+#manage-results .empty { display: grid; place-items: center; }
+#manage-results > .identity-card-body { border-top: 0; }
+#member-fields .identity-card-body { border-top: 0; }
 
 .toast { position: fixed; right: 24px; bottom: 24px; z-index: 20; max-width: min(420px, calc(100% - 48px)); padding: 11px 15px; transform: translateY(16px); border-radius: 6px; background: #1f6b45; color: #fff; opacity: 0; pointer-events: none; transition: opacity .16s, transform .16s; }
 .toast.danger { background: #a72b2b; }
@@ -215,6 +242,13 @@ dialog::backdrop { background: rgba(21, 29, 40, .48); }
   .batch-toolbar { align-items: stretch; flex-direction: column; }
   .batch-actions { flex-wrap: wrap; }
   .batch-actions .button { flex: 1; }
+  .manage-row { align-items: stretch; flex-direction: column; gap: 6px; }
+  .manage-row .batch-actions { justify-content: flex-end; }
+  .manage-tools select, #manage-targets { flex: 1 1 150px; min-width: 0; }
+  .manage-tools #manage-group { flex-basis: 100%; }
+  .manage-tools .checkbox { white-space: normal; }
+  .manage-tools .checkbox input { flex: none; }
+  .manage-block, #manage-alert, .manage-row { padding: 14px 16px; }
   table { min-width: 0; }
   thead { display: none; }
   tbody { display: block; }
@@ -305,4 +339,8 @@ dialog::backdrop { background: rgba(21, 29, 40, .48); }
   .form-grid label, .batch-overwrite .checkbox { color: #c3ccd7; }
   th { color: #aeb8c4; background: #1b2128; }
   .text-button { color: #c3ccd7; }
+  .manage-block, #manage-alert, .manage-row { border-color: #343c46; }
+  .manage-block p, .manage-row small, .confirm-dialog p { color: #aeb8c4; }
+  .text-button.danger { color: #ff9e94; }
+  .text-button.primary, .view-tab.active { color: #86c6ff; }
 }

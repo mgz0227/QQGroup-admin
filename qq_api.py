@@ -21,6 +21,27 @@ ERROR_HINTS = {
     11265: "机器人已被封禁",
     11282: "机器人不是群管理员，或入群时未获得管理员授权",
     40011030: "QQ 入群申请接口判定机器人不是群管理员；请确认机器人已在目标群获得管理员权限",
+    40062003: "无撤回权限，请检查机器人管理员身份及目标是否为普通成员",
+    40064004: "消息已超过 2 分钟，无法撤回",
+    40064007: "机器人管理端未开启撤回权限",
+    40064008: "群主未授权机器人撤回他人消息",
+    40064009: "消息已被其他成员撤回",
+    40064010: "消息已被本机器人撤回",
+    40064011: "消息已被其他人撤回",
+    40103001: "查询的成员不在群中",
+    40103002: "群成员 OpenID 无效",
+    40103003: "群不可用",
+    40103004: "不允许对机器人、群主或管理员禁言或解禁",
+    40103005: "入群申请已处理",
+    40103006: "没有执行此操作的权限",
+    40103007: "入群审批令牌无效或已过期",
+    40103008: "群成员已达上限",
+    40103011: "请在机器人管理端开启“移除群成员”权限",
+    40103012: "请群主在本群授权机器人“移除群成员”",
+    40104001: "成员不在群中",
+    40104002: "无法移除机器人或操作者自身",
+    40104003: "入群审批策略不存在",
+    40104004: "成员 OpenID 参数无效",
     12002: "QQ API 拒绝了请求参数",
     850026: "QQ 无法下载文件 URL，请确认地址可公开访问",
     850031: "文件超过 QQ 官方大小限制",
@@ -290,6 +311,56 @@ class QQGroupAPI:
         group = self._id(group_openid, "群 OpenID")
         return await self._request("GET", f"/v2/groups/{group}/info")
 
+    async def list_members(
+        self, group_openid: str, *, cursor: str = ""
+    ) -> dict[str, Any]:
+        group = self._id(group_openid, "群 OpenID")
+        path = f"/v2/groups/{group}/members"
+        if cursor:
+            path += f"?cursor={quote(cursor, safe='')}"
+        return await self._request("GET", path)
+
+    async def get_member(
+        self, group_openid: str, member_openid: str
+    ) -> dict[str, Any]:
+        group = self._id(group_openid, "群 OpenID")
+        member = self._id(member_openid, "成员 OpenID")
+        return await self._request("GET", f"/v2/groups/{group}/members/{member}")
+
+    async def remove_members(
+        self, group_openid: str, member_openids: list[str]
+    ) -> dict[str, Any]:
+        group = self._id(group_openid, "群 OpenID")
+        if not isinstance(member_openids, list) or not 1 <= len(member_openids) <= 20:
+            raise ValueError("每次必须移除 1 到 20 个成员")
+        if any(
+            not isinstance(member, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", member)
+            for member in member_openids
+        ):
+            raise ValueError("成员 OpenID 无效")
+        result = await self._request(
+            "POST",
+            f"/v2/groups/{group}/batch_remove_members",
+            body={"member_openids": member_openids},
+        )
+        if (
+            not isinstance(result, dict)
+            or result.get("remove_members_result") != "success"
+        ):
+            raise QQAPIError(message="QQ 未确认移除成功，请核对群成员列表")
+        return result
+
+    async def list_announcements(
+        self, group_openid: str, *, cursor: str = "", limit: int = 10
+    ) -> dict[str, Any]:
+        if not 1 <= limit <= 50:
+            raise ValueError("limit 必须在 1 到 50 之间")
+        group = self._id(group_openid, "群 OpenID")
+        return await self._request(
+            "GET",
+            f"/v2/groups/{group}/announces?cursor={quote(cursor, safe='')}&limit={limit}",
+        )
+
     async def upload_group_file(
         self,
         group_openid: str,
@@ -398,8 +469,8 @@ class QQGroupAPI:
         limit: int = 20,
         cursor: str = "",
     ) -> dict[str, Any]:
-        if not 1 <= limit <= 100:
-            raise ValueError("limit 必须在 1 到 100 之间")
+        if not 1 <= limit <= 50:
+            raise ValueError("limit 必须在 1 到 50 之间")
         group = self._id(group_openid, "群 OpenID")
         body: dict[str, Any] = {"limit": limit}
         if cursor:
@@ -418,17 +489,13 @@ class QQGroupAPI:
         op: str,
         join_request_id: str,
         reject_reason: str = "",
-        add_to_member_blacklist: bool = False,
     ) -> Any:
         validate_choice(op, {"approve", "decline"}, label="审批动作")
         group = self._id(group_openid, "群 OpenID")
         member = self._id(member_openid, "成员 OpenID")
         body: dict[str, Any] = {"op": op, "join_request_id": join_request_id}
-        if op == "decline":
-            if reject_reason:
-                body["reject_reason"] = reject_reason
-            if add_to_member_blacklist:
-                body["add_to_member_blacklist"] = True
+        if op == "decline" and reject_reason:
+            body["reject_reason"] = reject_reason
         return await self._request(
             "POST",
             f"/v2/groups/{group}/approval_join_request/{member}",
@@ -447,8 +514,8 @@ class QQGroupAPI:
         group_openid: str,
         members: list[dict[str, Any]],
     ) -> Any:
-        if not 1 <= len(members) <= 10:
-            raise ValueError("每次必须设置 1 到 10 个成员")
+        if not 1 <= len(members) <= 20:
+            raise ValueError("每次必须设置 1 到 20 个成员")
         for member in members:
             op = validate_choice(
                 str(member.get("op") or ""),
@@ -478,8 +545,8 @@ class QQGroupAPI:
         limit: int = 20,
         cursor: str = "",
     ) -> dict[str, Any]:
-        if not 1 <= limit <= 100:
-            raise ValueError("limit 必须在 1 到 100 之间")
+        if not 1 <= limit <= 50:
+            raise ValueError("limit 必须在 1 到 50 之间")
         body: dict[str, Any] = {"limit": limit}
         if cursor:
             body["cursor"] = cursor
