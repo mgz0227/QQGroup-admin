@@ -47,6 +47,22 @@ class TestCustomFilter:
         self.raise_error = raise_error
 
 
+class TestCommandFilter:
+    def __init__(self, command_name, alias, handler_md):
+        self.command_name = command_name
+        self.alias = alias
+        self.handler_md = handler_md
+
+    def custom_filter_ok(self, event, cfg):
+        return True
+
+
+def fake_handler_metadata(handler, event_type):
+    return SimpleNamespace(
+        handler=handler, event_type=event_type, event_filters=[], enabled=True
+    )
+
+
 class TestPlain:
     def __init__(self, text):
         self.text = text
@@ -71,7 +87,7 @@ astrbot_event.AstrMessageEvent = object
 astrbot_event.filter = SimpleNamespace(
     PlatformAdapterType=SimpleNamespace(QQOFFICIAL=1, QQOFFICIAL_WEBHOOK=2),
     EventMessageType=SimpleNamespace(GROUP_MESSAGE=1),
-    PermissionType=SimpleNamespace(ADMIN=1),
+    PermissionType=SimpleNamespace(ADMIN=1, MEMBER=2),
     command=identity_decorator,
     platform_adapter_type=identity_decorator,
     event_message_type=identity_decorator,
@@ -95,6 +111,16 @@ sys.modules.update(
         "astrbot.api.message_components": astrbot_message_components,
         "astrbot.api.star": astrbot_star,
         "astrbot.api.web": astrbot_web,
+        "astrbot.core.star.filter.command": SimpleNamespace(
+            CommandFilter=TestCommandFilter
+        ),
+        "astrbot.core.star.register.star_handler": SimpleNamespace(
+            get_handler_or_create=fake_handler_metadata
+        ),
+        "astrbot.core.star.star": SimpleNamespace(star_map={}),
+        "astrbot.core.star.star_handler": SimpleNamespace(
+            EventType=SimpleNamespace(AdapterMessageEvent=1)
+        ),
     }
 )
 

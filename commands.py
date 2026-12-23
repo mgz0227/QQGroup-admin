@@ -57,7 +57,7 @@ COMMANDS = {
 DEFAULT_NAMES = {cmd.name: key for key, cmd in COMMANDS.items()}
 DEFAULT_NAMES["踢人"] = "kick"
 NAME = re.compile(r"[\u4e00-\u9fffA-Za-z0-9_-]{1,20}")
-HEAD = re.compile(r"/?([\u4e00-\u9fffA-Za-z0-9_-]{1,20})(?=$|\s|@|<@|<qqbot-at-)")
+BOUNDARY = re.compile(r"$|\s|@|<@|<qqbot-at-")
 MEMBER_COMMANDS = {
     "kick",
     "global_add",
@@ -73,8 +73,12 @@ MEMBER_COMMANDS = {
 
 
 class CommandSettings:
-    def __init__(self, rows: list | None = None, *, restoring: bool = False):
-        self._names = DEFAULT_NAMES.copy()
+    def __init__(
+        self, native: dict, rows: list | None = None, *, restoring: bool = False
+    ):
+        # AstrBot changes command names, aliases and switches in place at runtime.
+        self._native = native
+        self._custom: dict[str, str] = {}
         self._rows = {
             key: {
                 "key": key,
@@ -106,9 +110,17 @@ class CommandSettings:
                 raise ValueError(
                     f"“{label}”的名称无效，请输入 1 至 20 个字符，至少含一个汉字或字母"
                 )
-            previous = self._names.get(name.casefold())
+            token = name.casefold()
+            previous = DEFAULT_NAMES.get(token) or self._custom.get(token)
             if previous and previous != key:
                 raise ValueError(f"“{name}”与“{COMMANDS[previous].name}”重名")
+            if name != label:
+                if not restoring and any(
+                    other != key and trigger.casefold() == token
+                    for trigger, other in self._triggers()
+                ):
+                    raise ValueError(f"“{name}”与 AstrBot 指令或别名重名")
+                self._custom[token] = key
             enabled = row.get("recall_enabled")
             seconds = row.get("recall_seconds")
             mode = row.get("reply_recall", "inherit")
@@ -122,7 +134,6 @@ class CommandSettings:
                 recall_seconds=seconds,
                 reply_recall=mode,
             )
-            self._names[name.casefold()] = key
         if not restoring and seen != COMMANDS.keys():
             raise ValueError("指令列表不完整，请刷新后再保存")
 
@@ -130,7 +141,20 @@ class CommandSettings:
         return {"commands": [row.copy() for row in self._rows.values()]}
 
     def name(self, key: str) -> str:
-        return self._rows[key]["name"]
+        row = self._rows[key]
+        if row["name"] != row["default_name"]:
+            return row["name"]
+        return self._native[key].command_name
+
+    def enabled(self, key: str) -> bool:
+        return self._native[key].handler_md.enabled
+
+    def _triggers(self):
+        for key, command in self._native.items():
+            yield command.command_name, key
+            for alias in command.alias:
+                yield alias, key
+        yield from self._custom.items()
 
     def help_line(self, key: str) -> str:
         return f"/{self.name(key)} {COMMANDS[key].usage}".rstrip()
@@ -142,14 +166,31 @@ class CommandSettings:
         return delay if row["recall_enabled"] else 0, reply
 
     def match(self, text: str) -> tuple[str, str] | None:
-        text = text.strip()
-        match = HEAD.match(text)
-        if not match:
+        text = text.strip().removeprefix("/")
+        # Native names can contain spaces. Match the longest complete name,
+        # preserving the original spelling and spacing of its arguments.
+        end = 0
+        keys = set()
+        for name, key in self._triggers():
+            size = len(name)
+            if not size or size < end or size > len(text):
+                continue
+            if text[:size].casefold() != name.casefold() or not BOUNDARY.match(
+                text, size
+            ):
+                continue
+            if size > end:
+                keys.clear()
+                end = size
+            keys.add(key)
+        # A later rename in AstrBot can collide with a saved WebUI shortcut.
+        # Never guess which moderation operation the sender intended.
+        if len(keys) != 1:
             return None
-        key = self._names.get(match[1].casefold())
-        if not key:
+        key = keys.pop()
+        if not self.enabled(key):
             return None
-        args = text[match.end() :].strip()
+        args = text[end:].strip()
         if args.startswith(("@", "<@", "<qqbot-at-")) and key not in MEMBER_COMMANDS:
             return None
         if key in MEMBER_COMMANDS:
@@ -162,14 +203,16 @@ class CommandSettings:
 class CommandPreferences:
     def __init__(self, plugin: Any):
         self.plugin = plugin
-        self.current = CommandSettings()
+        self.current = CommandSettings(plugin.native_commands)
         self._lock = asyncio.Lock()
 
     async def load(self) -> None:
         saved = await self.plugin.get_kv_data(COMMANDS_KEY, {})
         try:
             if isinstance(saved, dict):
-                self.current = CommandSettings(saved.get("commands"), restoring=True)
+                self.current = CommandSettings(
+                    self.plugin.native_commands, saved.get("commands"), restoring=True
+                )
         except ValueError as exc:
             self.plugin.logger.warning("指令配置无效，使用默认值：%s", exc)
 
@@ -178,7 +221,7 @@ class CommandPreferences:
             payload.get("commands"), list
         ):
             raise TypeError("请提交完整的指令设置")
-        updated = CommandSettings(payload["commands"])
+        updated = CommandSettings(self.plugin.native_commands, payload["commands"])
         async with self._lock:
             await self.plugin.put_kv_data(COMMANDS_KEY, updated.export())
             self.current = updated

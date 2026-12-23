@@ -40,6 +40,92 @@ class GroupCommandsTest(unittest.IsolatedAsyncioTestCase):
     async def run_command(self, event):
         return [result async for result in self.plugin.manage_command(event)]
 
+    def native_matches(self, event):
+        with patch.dict(
+            suite.module.star_map,
+            {suite.module.__name__: SimpleNamespace(star_cls=self.plugin)},
+        ):
+            return [
+                key
+                for key, native in self.plugin.native_commands.items()
+                if native.filter(event, self.plugin.config)
+            ]
+
+    def test_native_commands_have_unique_handlers_and_resolve_once(self):
+        commands = self.plugin.native_commands
+        self.assertEqual(commands.keys(), suite.module.COMMANDS.keys())
+        self.assertEqual(len(commands), 33)
+        names = set()
+        for key, native in commands.items():
+            handler = native.handler_md.handler
+            names.add(handler.__name__)
+            self.assertIs(getattr(type(self.plugin), handler.__name__), handler)
+            self.assertIsInstance(native, suite.TestCommandFilter)
+            self.assertIn(native, native.handler_md.event_filters)
+            self.assertIn(native.command_name, handler.__doc__)
+            for prefix in ("", "/"):
+                event = self.event(prefix + native.command_name)
+                event.get_message_str = Mock(return_value=event.message_str)
+                self.assertEqual(self.native_matches(event), [key])
+                event.get_message_str.assert_called_once()
+        self.assertEqual(len(names), len(commands))
+        self.assertEqual(self.native_matches(self.event("踢足球")), [])
+        guild = self.event("群帮助")
+        guild.message_obj.raw_message.group_openid = ""
+        self.assertEqual(self.native_matches(guild), [])
+
+    async def test_native_switch_applies_to_all_spellings_including_web_alias(self):
+        await self.configure({"kick": {"name": "踢"}})
+        native = self.plugin.native_commands["kick"]
+        for text in ("踢人 @甲", "踢出@甲", "/踢 @甲", "踢@甲"):
+            self.assertEqual(self.native_matches(self.event(text)), ["kick"])
+        event = self.event("踢@甲", mentions=[{"member_openid": "u"}])
+        [key] = self.native_matches(event)
+        handler = self.plugin.native_commands[key].handler_md.handler
+        with patch.object(native.handler_md, "enabled", False):
+            for text in ("踢人 @甲", "踢出@甲", "/踢 @甲", "踢@甲"):
+                self.assertEqual(self.native_matches(self.event(text)), [])
+            self.assertEqual([r async for r in handler(self.plugin, event)], [])
+            [help_text] = await self.run_command(self.event("群帮助", mid="help"))
+            self.assertNotIn("/踢 @成员", help_text)
+        self.request.assert_not_awaited()
+        [reply] = [r async for r in handler(self.plugin, event)]
+        self.assertIn("已踢出 1 人", reply)
+        self.request.assert_awaited_once()
+
+    async def test_native_rename_and_conflicting_alias_never_route_to_wrong_action(
+        self,
+    ):
+        await self.configure({"kick": {"name": "踢"}})
+        native = self.plugin.native_commands["help"]
+        with (
+            patch.object(native, "command_name", "群管 帮助"),
+            patch.object(native, "alias", {"Help!", "踢", "菜单"}),
+        ):
+            for text in ("群管 帮助", "/help!", "菜单"):
+                self.assertEqual(self.native_matches(self.event(text)), ["help"])
+            for text in ("群帮助", "踢 @甲"):
+                self.assertEqual(self.native_matches(self.event(text)), [])
+            self.assertEqual(self.native_matches(self.event("踢出 @甲")), ["kick"])
+            data = (await self.get())["data"]
+            data["commands"][0]["name"] = "菜单"
+            self.plugin._web._payload.return_value = data
+            self.assertEqual((await self.save())[1], 400)
+        self.request.assert_not_awaited()
+
+    async def test_astrbot_permission_denial_stops_other_replies(self):
+        event = self.event("/踢出 @甲", "member")
+        self.assertEqual(self.native_matches(event), ["kick"])
+        event.get_extra = Mock(return_value=[])
+        self.plugin._audit_group_message_impl = AsyncMock()
+        await self.plugin.block_ai_input(event)
+        self.assertTrue(event.stopped)
+        event.should_call_llm.assert_called_once_with(True)
+        self.plugin._audit_group_message_impl.assert_awaited_once_with(
+            event, blacklist_only=True, silent=True
+        )
+        self.request.assert_not_awaited()
+
     async def configure(self, changes):
         data = (await self.get())["data"]
         rows = {row["key"]: row for row in data["commands"]}

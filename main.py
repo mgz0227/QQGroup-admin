@@ -14,12 +14,16 @@ from functools import wraps
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import astrbot.api.message_components as Comp
 from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.star import Context, Star
+from astrbot.core.star.filter.command import CommandFilter
+from astrbot.core.star.register.star_handler import get_handler_or_create
+from astrbot.core.star.star import star_map
+from astrbot.core.star.star_handler import EventType
 
 from .bilibili import (
     BilibiliAPIError,
@@ -474,7 +478,32 @@ def split_message(text: str, limit: int = 3000) -> list[str]:
     return chunks or [""]
 
 
+class QQCommandFilter(CommandFilter):
+    """Expose one native command while accepting QQ's optional slash and inline @."""
+
+    def __init__(self, key, handler_md):
+        aliases = {name for name, action in DEFAULT_NAMES.items() if action == key}
+        aliases.discard(COMMANDS[key].name)
+        super().__init__(COMMANDS[key].name, aliases, handler_md)
+        self.key = key
+
+    def filter(self, event: AstrMessageEvent, cfg: AstrBotConfig) -> bool:
+        # All command filters see the same event. Resolve even a miss only once.
+        if not hasattr(event, "_qqgroup_admin_match"):
+            plugin = getattr(star_map.get(__name__), "star_cls", None)
+            if plugin is None or not plugin._command_group(event):
+                event._qqgroup_admin_match = None
+                return False
+            event._qqgroup_admin_match = plugin.commands.current.match(
+                event.get_message_str() or ""
+            )
+        match = event._qqgroup_admin_match
+        return bool(match and match[0] == self.key and self.custom_filter_ok(event, cfg))
+
+
 class QQGroupAdmin(Star):
+    native_commands: ClassVar[dict[str, QQCommandFilter]] = {}
+
     def __init__(self, context: Context, config: AstrBotConfig) -> None:
         super().__init__(context)
         self.config = config
@@ -5973,6 +6002,16 @@ class QQGroupAdmin(Star):
         group_openid = str(event.get_group_id() or "")
         if not group_openid:
             return
+        # A stricter AstrBot permission may have excluded the matched handler.
+        # Don't turn a denied command into a keyword or AI conversation.
+        match = getattr(event, "_qqgroup_admin_match", None)
+        if match and self.native_commands[match[0]].handler_md not in event.get_extra(
+            "activated_handlers", []
+        ):
+            event.should_call_llm(True)
+            event.stop_event()
+            await self._audit_group_message_impl(event, blacklist_only=True, silent=True)
+            return
         entry = self._group_config(group_openid)
         if not entry or str(entry.get("platform_id") or "") != str(
             event.get_platform_id()
@@ -6576,21 +6615,29 @@ class QQGroupAdmin(Star):
         self._context(event)
         options = self.commands.current
         lines = ["QQ 群管指令（群主和管理员可直接发送，/ 可省略）"]
-        lines.extend(options.help_line(key) for key in COMMANDS)
+        lines.extend(options.help_line(key) for key in COMMANDS if options.enabled(key))
         yield event.plain_result("\n".join(lines))
 
-    @filter.platform_adapter_type(QQ_PLATFORM_TYPES)
-    @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize)
-    async def manage_command(self, event: AstrMessageEvent):
+    @classmethod
+    def _command_group(cls, event: AstrMessageEvent) -> str:
+        # QQ guild channels share the GROUP_MESSAGE event type.
+        raw = event.message_obj.raw_message
+        return str(
+            getattr(raw, "group_openid", "")
+            or cls._raw_data(event).get("group_openid")
+            or ""
+        )
+
+    async def manage_command(self, event: AstrMessageEvent, expected_key: str = ""):
         """Handle QQ group commands before history, keywords and default AI replies."""
         options = self.commands.current
         match = options.match(event.get_message_str() or "")
-        if not match:
+        if not match or (expected_key and match[0] != expected_key):
             return
         raw = event.message_obj.raw_message
         data = self._raw_data(event)
-        group = str(getattr(raw, "group_openid", "") or data.get("group_openid") or "")
-        if not group:  # QQ guild channels share the GROUP_MESSAGE event type.
+        group = self._command_group(event)
+        if not group:
             return
         key, args = match
         prevent_llm = getattr(event, "should_call_llm", None)
@@ -9352,3 +9399,32 @@ class QQGroupAdmin(Star):
                 else ""
             )
         )
+
+
+def _register_group_command(key: str) -> None:
+    """Give each action its own stable AstrBot handler, independent of its name."""
+    command = COMMANDS[key]
+
+    async def invoke(self, event: AstrMessageEvent):
+        async for result in self.manage_command(event, expected_key=key):
+            yield result
+
+    invoke.__name__ = f"qq_command_{key}"
+    invoke.__qualname__ = f"QQGroupAdmin.{invoke.__name__}"
+    invoke.__doc__ = f"仅限 QQ 群主和群管理员。用法：{command.name} {command.usage}".rstrip()
+    setattr(QQGroupAdmin, invoke.__name__, invoke)
+    filter.event_message_type(
+        filter.EventMessageType.GROUP_MESSAGE, priority=sys.maxsize
+    )(invoke)
+    filter.platform_adapter_type(QQ_PLATFORM_TYPES)(invoke)
+    metadata = get_handler_or_create(invoke, EventType.AdapterMessageEvent)
+    native = QQCommandFilter(key, metadata)
+    metadata.event_filters.append(native)
+    # AstrBot permissions can further restrict use. QQ's own role check always
+    # runs in manage_command and ordinary members never receive a denial reply.
+    filter.permission_type(filter.PermissionType.MEMBER, raise_error=False)(invoke)
+    QQGroupAdmin.native_commands[key] = native
+
+
+for _key in COMMANDS:
+    _register_group_command(_key)
